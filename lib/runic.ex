@@ -4308,11 +4308,11 @@ defmodule Runic do
   defp validate_port_schema(schema, _component_type), do: schema
 
   # Normalize AST by removing metadata (line numbers, context, etc) for content addressing
-  defp normalize_ast(ast) do
+  defp normalize_ast(ast, keep_meta \\ []) do
     Macro.prewalk(ast, fn
-      {form, _meta, args} when is_list(args) ->
-        # Remove all metadata, keep just the form and args
-        {form, [], args}
+      {form, meta, args} when is_list(args) ->
+        # Remove metadata except keys that change how the AST evaluates
+        {form, Keyword.take(meta, keep_meta), args}
 
       {form, _meta, ctx} when is_atom(ctx) or is_nil(ctx) ->
         # Variable node - remove metadata but keep context
@@ -4338,8 +4338,10 @@ defmodule Runic do
   # Build a Closure struct from rewritten source AST and variable bindings
   # NOTE: `rewritten_source` should be the result of traverse_expression, not the original source
   defp build_closure(rewritten_source, variable_bindings, caller_context) do
-    # Normalize the source AST for content addressability (remove line numbers, etc)
-    normalized_source = normalize_ast(rewritten_source)
+    # Remove line numbers and other metadata, but keep `no_parens` so `map.field`
+    # evaluates as field access (not a deprecated `map.field()` call) after from_log.
+    # The closure's identity projection strips it, so hashes don't change.
+    normalized_source = normalize_ast(rewritten_source, [:no_parens])
 
     if not Enum.empty?(variable_bindings) do
       quote do
