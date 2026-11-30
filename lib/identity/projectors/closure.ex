@@ -3,9 +3,18 @@ defimpl Runic.Identity.Projectable, for: Runic.Closure do
     %{
       kind: :closure,
       version: 1,
-      source: closure.source,
+      source: strip_meta(closure.source),
       bindings: project_bindings(closure.bindings)
     }
+  end
+
+  # Identity ignores AST metadata (such as `no_parens`, kept for evaluation) so
+  # closures hash the same whether or not their source carries it.
+  defp strip_meta(source) do
+    Macro.prewalk(source, fn
+      {form, meta, args} when is_list(meta) -> {form, [], args}
+      other -> other
+    end)
   end
 
   defp project_bindings(map) when is_map(map) and not is_struct(map) do

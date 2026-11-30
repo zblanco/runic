@@ -298,4 +298,39 @@ defmodule Runic.ClosureTest do
       assert result == 60
     end
   end
+
+  describe "Closure source metadata" do
+    require Runic
+
+    test "map field access survives from_log without a deprecation warning" do
+      workflow =
+        Runic.Workflow.new()
+        |> Runic.Workflow.add(Runic.step(fn state -> state.steps + 1 end, name: :inc))
+
+      stderr =
+        ExUnit.CaptureIO.capture_io(:stderr, fn ->
+          restored = workflow |> Runic.Workflow.build_log() |> Runic.Workflow.from_log()
+
+          assert [2] =
+                   restored
+                   |> Runic.Workflow.react_until_satisfied(%{steps: 1})
+                   |> Runic.Workflow.raw_productions()
+        end)
+
+      refute stderr =~ "deprecated"
+    end
+
+    test "evaluation metadata kept in the source does not change the closure hash" do
+      step = Runic.step(fn state -> state.steps + 1 end, name: :inc)
+
+      stripped =
+        Macro.prewalk(step.closure.source, fn
+          {form, meta, args} when is_list(meta) -> {form, [], args}
+          other -> other
+        end)
+
+      refute stripped == step.closure.source
+      assert Closure.new(stripped, %{}, nil).hash == step.closure.hash
+    end
+  end
 end
