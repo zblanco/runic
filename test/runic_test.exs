@@ -321,6 +321,40 @@ defmodule RunicTest do
       assert {:config_mode_matched, :ready} in result
     end
 
+    test "condition form supports a pinned variable without meta expressions" do
+      build = fn max_steps ->
+        Runic.rule(
+          name: :continue,
+          condition: fn %{steps: steps} -> steps < ^max_steps end,
+          reaction: fn state -> {:continue, state} end
+        )
+      end
+
+      rule = build.(3)
+
+      assert rule.closure.bindings == %{max_steps: 3}
+      refute rule.hash == build.(7).hash
+
+      workflow = Workflow.new() |> Workflow.add(rule)
+
+      assert [{:continue, %{steps: 1}}] =
+               workflow
+               |> Workflow.react_until_satisfied(%{steps: 1})
+               |> Workflow.raw_productions()
+
+      assert [] =
+               workflow
+               |> Workflow.react_until_satisfied(%{steps: 5})
+               |> Workflow.raw_productions()
+
+      restored = workflow |> Workflow.build_log() |> Workflow.from_log()
+
+      assert [{:continue, %{steps: 2}}] =
+               restored
+               |> Workflow.react_until_satisfied(%{steps: 2})
+               |> Workflow.raw_productions()
+    end
+
     test "condition form supports pinned variable alongside state_of/1" do
       minimum_counter = 5
 

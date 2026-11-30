@@ -1248,7 +1248,7 @@ defmodule Runic do
           reaction_meta_refs
         )
       else
-        workflow_of_rule({condition, rewritten_reaction}, arity)
+        workflow_of_rule({rewritten_condition, rewritten_reaction}, arity)
       end
 
     source =
