@@ -9,6 +9,13 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ### Changed
 
+- The cost of a run no longer grows with the square of workflow size. A Fact's
+  causal depth is read from its production edge. A Join in a workflow without a
+  Call skips the Call-ancestor walk. An execution scope remembers the lineage
+  it has resolved. A Join reads its earlier arrivals only when it can complete.
+  Connecting a Call draws a `:call_site` edge; a snapshot saved before this
+  edge gains it on decode. `Runic.Workflow.Execution` has a private `lineage`
+  field.
 - **Breaking:** generated workflow identities now use versioned,
   domain-separated SHA-256 `%Runic.Identity{}` values instead of integer
   `phash2` hashes. This affects component, connection, workflow artifact, Fact,

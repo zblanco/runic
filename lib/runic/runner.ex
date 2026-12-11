@@ -624,7 +624,9 @@ defmodule Runic.Runner do
   end
 
   defp normalize_snapshot_workflow(workflow) do
-    Map.put(workflow, :run_context, %{})
+    workflow
+    |> Map.put(:run_context, %{})
+    |> Workflow.mark_call_sites()
   end
 
   @doc """

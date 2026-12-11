@@ -728,11 +728,7 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
       |> Enum.with_index()
       |> Map.new()
 
-    joined_edges =
-      workflow.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(workflow, join, fact))
+    joined_edges = Workflow.joined_edges(workflow, join, fact)
 
     possible_priors_by_parent =
       joined_edges
@@ -796,11 +792,7 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
       |> Map.new()
 
     # Get current join state from graph
-    joined_edges =
-      workflow.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(workflow, join, fact))
+    joined_edges = Workflow.joined_edges(workflow, join, fact)
 
     # Collect satisfied facts by parent
     satisfied_by_parent =

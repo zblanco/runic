@@ -4701,10 +4701,14 @@ defmodule Runic.Workflow do
     do: Private.prepare_next_runnables(workflow, node, fact)
 
   @doc """
-  Computes the causal depth of a fact by walking its ancestry chain.
+  Computes the causal depth of a fact from its ancestry chain.
 
   Replaces generation counter for causal ordering. A fact with no ancestry
   (root input) has depth 0. Each causal step adds 1 to the depth.
+
+  The edge that records a production carries the produced fact's depth as its
+  weight, so a recorded fact resolves in constant time. A fact with no recorded
+  production walks to its nearest recorded ancestor.
 
   ## Examples
 
@@ -4718,24 +4722,39 @@ defmodule Runic.Workflow do
   def ancestry_depth(%__MODULE__{}, %Fact{ancestry: nil}), do: 0
   def ancestry_depth(%__MODULE__{}, %FactRef{ancestry: nil}), do: 0
 
-  def ancestry_depth(%__MODULE__{graph: graph} = workflow, %Fact{
-        ancestry: {_producer_hash, parent_fact_hash}
-      }) do
-    case Map.get(graph.vertices, parent_fact_hash) do
-      %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
-      %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
-      nil -> 1
+  def ancestry_depth(
+        %__MODULE__{graph: graph} = workflow,
+        %{ancestry: {producer_hash, parent_fact_hash}, hash: hash} = fact
+      )
+      when is_struct(fact, Fact) or is_struct(fact, FactRef) do
+    case recorded_depth(graph, producer_hash, hash) do
+      nil ->
+        case Map.get(graph.vertices, parent_fact_hash) do
+          %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
+          %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
+          nil -> 1
+        end
+
+      depth ->
+        depth
     end
   end
 
-  def ancestry_depth(%__MODULE__{graph: graph} = workflow, %FactRef{
-        ancestry: {_producer_hash, parent_fact_hash}
-      }) do
-    case Map.get(graph.vertices, parent_fact_hash) do
-      %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
-      %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
-      nil -> 1
-    end
+  # A production edge is drawn with the produced fact's causal depth as its
+  # weight. A weight below one is an unrecorded depth from an older event.
+  @production_labels [:produced, :state_produced, :state_initiated, :reduced, :fan_out]
+
+  defp recorded_depth(graph, producer_hash, fact_hash) do
+    graph
+    |> Multigraph.edges(producer_hash, fact_hash)
+    |> Enum.find_value(fn
+      %{label: label, weight: weight}
+      when label in @production_labels and is_integer(weight) and weight > 0 ->
+        weight
+
+      _edge ->
+        nil
+    end)
   end
 
   @doc """
@@ -5373,15 +5392,56 @@ defmodule Runic.Workflow do
     end
   end
 
+  # The facts a join has received and not yet consumed, read from the `:joined`
+  # edge partition so that the join's other edges are not visited.
+  @doc false
+  def joined_edges(%__MODULE__{graph: graph} = workflow, join, fact) do
+    graph
+    |> Multigraph.in_edges(join, by: :joined)
+    |> Enum.filter(join_input_filter(workflow, join, fact))
+  end
+
+  @doc false
+  def joined_count(%__MODULE__{graph: graph}, join) do
+    graph.edge_index
+    |> Map.get(:joined, %{})
+    |> Map.get(Components.vertex_id_of(join), MapSet.new())
+    |> MapSet.size()
+  end
+
   # Only Call-containing joins acquire this input-root contract. Existing native
   # joins without a Call ancestor retain their prior producer-only selection.
   @doc false
   def join_input_filter(workflow, join, fact) do
-    if call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do
+    if calls?(workflow.graph) and
+         call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do
       root = local_root_ancestor_hash(workflow, fact)
       &same_local_root?(workflow, &1.v1, root)
     else
       fn _ -> true end
+    end
+  end
+
+  # Connecting a Call draws one `:call_site` edge, so a graph without that edge
+  # partition has no Call and no join in it needs the ancestor walk.
+  @doc false
+  def mark_call_site(%__MODULE__{} = workflow, %Runic.Workflow.Call{output: output} = call),
+    do: draw_connection(workflow, call, output, :call_site)
+
+  # A snapshot from before the `:call_site` edge holds Calls without one.
+  @doc false
+  def mark_call_sites(%__MODULE__{graph: graph} = workflow) do
+    for %Runic.Workflow.Call{output: output} = call <- Multigraph.vertices(graph),
+        Multigraph.has_vertex?(graph, output),
+        reduce: workflow do
+      marked -> mark_call_site(marked, call)
+    end
+  end
+
+  defp calls?(%Multigraph{edge_index: index}) do
+    case index do
+      %{call_site: sites} -> map_size(sites) > 0
+      _ -> false
     end
   end
 

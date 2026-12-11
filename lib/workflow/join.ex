@@ -24,11 +24,12 @@ defimpl Runic.Workflow.Coordinator, for: Runic.Workflow.Join do
       |> Enum.with_index()
       |> Map.new()
 
+    # A join with fewer received facts than parents cannot complete, so an
+    # early arrival does not read the facts that came before it.
     joined_edges =
-      wf.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(wf, join, fact))
+      if Workflow.joined_count(wf, join) < length(join.joins),
+        do: [],
+        else: Workflow.joined_edges(wf, join, fact)
 
     satisfied_by_parent =
       joined_edges
