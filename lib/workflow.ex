@@ -266,6 +266,7 @@ defmodule Runic.Workflow do
   @type t() :: %__MODULE__{
           name: String.t(),
           graph: Multigraph.t(),
+          call_sites_indexed?: boolean(),
           hash: Runic.Identity.t() | integer() | binary() | nil,
           # name -> component hash
           components: map(),
@@ -295,6 +296,7 @@ defmodule Runic.Workflow do
   defstruct name: nil,
             hash: nil,
             graph: nil,
+            call_sites_indexed?: true,
             components: %{},
             before_hooks: %{},
             after_hooks: %{},
@@ -1163,27 +1165,24 @@ defmodule Runic.Workflow do
 
   defp validate_target_paths!(resolved) do
     resolved
-    |> Enum.group_by(& &1.connection.target_port)
-    |> Enum.each(fn {port, port_connections} ->
-      indexed_connections = Enum.with_index(port_connections)
-
-      for {left, left_index} <- indexed_connections,
-          {right, right_index} <- indexed_connections,
-          left_index < right_index,
-          paths_overlap?(left.connection.target_path, right.connection.target_path) do
-        raise ArgumentError,
-              "target port #{inspect(port)} has overlapping assignments at #{inspect(left.connection.target_path)} and #{inspect(right.connection.target_path)}"
-      end
+    |> Enum.group_by(& &1.connection.target_port, & &1.connection.target_path)
+    |> Enum.each(fn {port, paths} ->
+      # In list order a path precedes all its descendants. If it overlaps
+      # any other assignment, it must overlap its immediate successor.
+      paths |> Enum.sort() |> check_adjacent_paths!(port)
     end)
   end
 
-  defp paths_overlap?([], _path), do: true
-  defp paths_overlap?(_path, []), do: true
+  defp check_adjacent_paths!([left, right | _] = paths, port) do
+    if List.starts_with?(right, left) do
+      raise ArgumentError,
+            "target port #{inspect(port)} has overlapping assignments at #{inspect(left)} and #{inspect(right)}"
+    end
 
-  defp paths_overlap?(left, right) do
-    prefix_length = min(length(left), length(right))
-    Enum.take(left, prefix_length) == Enum.take(right, prefix_length)
+    check_adjacent_paths!(tl(paths), port)
   end
+
+  defp check_adjacent_paths!(_paths, _port), do: :ok
 
   defp validate_connection_types!(
          producer,
@@ -3710,7 +3709,7 @@ defmodule Runic.Workflow do
       |> Keyword.put_new(:runnable_order, :stable)
       |> maybe_convert_deadline()
 
-    {execution, input_fact} = Execution.start(workflow, input, opts)
+    {execution, input_fact} = Execution.start_buffered(workflow, input, opts)
     emit_events = workflow.emit_events
     uncommitted_events = workflow.uncommitted_events
 
@@ -4652,7 +4651,8 @@ defmodule Runic.Workflow do
   """
   @spec is_runnable?(Runic.Workflow.t()) :: boolean()
   def is_runnable?(%__MODULE__{graph: graph}) do
-    not Enum.empty?(Multigraph.edges(graph, by: [:runnable, :matchable]))
+    map_size(Map.get(graph.edge_index, :runnable, %{})) > 0 or
+      map_size(Map.get(graph.edge_index, :matchable, %{})) > 0
   end
 
   @doc """
@@ -4701,10 +4701,13 @@ defmodule Runic.Workflow do
     do: Private.prepare_next_runnables(workflow, node, fact)
 
   @doc """
-  Computes the causal depth of a fact by walking its ancestry chain.
+  Computes the causal depth of a fact from its ancestry chain.
 
   Replaces generation counter for causal ordering. A fact with no ancestry
   (root input) has depth 0. Each causal step adds 1 to the depth.
+
+  A production edge can record depth as its weight. When the weight is
+  ambiguous, follow the fact's parent to the nearest recorded ancestor.
 
   ## Examples
 
@@ -4718,24 +4721,40 @@ defmodule Runic.Workflow do
   def ancestry_depth(%__MODULE__{}, %Fact{ancestry: nil}), do: 0
   def ancestry_depth(%__MODULE__{}, %FactRef{ancestry: nil}), do: 0
 
-  def ancestry_depth(%__MODULE__{graph: graph} = workflow, %Fact{
-        ancestry: {_producer_hash, parent_fact_hash}
-      }) do
-    case Map.get(graph.vertices, parent_fact_hash) do
-      %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
-      %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
-      nil -> 1
+  def ancestry_depth(
+        %__MODULE__{graph: graph} = workflow,
+        %{ancestry: {producer_hash, parent_fact_hash}, hash: hash} = fact
+      )
+      when is_struct(fact, Fact) or is_struct(fact, FactRef) do
+    case recorded_depth(graph, producer_hash, hash) do
+      nil ->
+        case Map.get(graph.vertices, parent_fact_hash) do
+          %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
+          %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
+          nil -> 1
+        end
+
+      depth ->
+        depth
     end
   end
 
-  def ancestry_depth(%__MODULE__{graph: graph} = workflow, %FactRef{
-        ancestry: {_producer_hash, parent_fact_hash}
-      }) do
-    case Map.get(graph.vertices, parent_fact_hash) do
-      %Fact{} = parent -> 1 + ancestry_depth(workflow, parent)
-      %FactRef{} = parent -> 1 + ancestry_depth(workflow, parent)
-      nil -> 1
-    end
+  # Multigraph defaults to 1 when a custom node omits the depth. An initial
+  # accumulator state uses the triggering input's depth but has its own parent.
+  # In both cases only the ancestry link establishes the depth.
+  @production_labels [:produced, :state_produced, :reduced, :fan_out]
+
+  defp recorded_depth(graph, producer_hash, fact_hash) do
+    graph
+    |> Multigraph.edges(producer_hash, fact_hash)
+    |> Enum.find_value(fn
+      %{label: label, weight: weight}
+      when label in @production_labels and is_integer(weight) and weight > 1 ->
+        weight
+
+      _edge ->
+        nil
+    end)
   end
 
   @doc """
@@ -4896,32 +4915,39 @@ defmodule Runic.Workflow do
   snapshot and retains it until released; it is a local selection tool, not a
   transport envelope. Create a new stream after applying results or composing nodes.
 
-  Only active edge partitions are visited, excluding retained production/history
-  edges. Runic's directed activation edges originate at Fact or FactRef vertices.
-  Resolve FactRef inputs before preparation, as for the eager dispatch API. Selecting
-  only that endpoint avoids duplicate visits without a frontier-sized dedup set.
+  Only active edge partitions are visited. Resolve FactRef inputs before
+  preparation, as for the eager dispatch API. Each partition is indexed at both
+  ends. Visit the side of the first entry so that selecting one activation
+  does not scan the other endpoints of a wide fan-out or join.
   """
   @spec activation_descriptors(t()) :: Enumerable.t()
   def activation_descriptors(%__MODULE__{graph: graph}) do
     [:runnable, :matchable]
     |> Stream.flat_map(fn label ->
-      graph.edge_index
-      |> Map.get(label, %{})
-      |> dispatch_map_entries()
-      |> Stream.flat_map(fn {owner, edge_keys} ->
-        case Map.get(graph.vertices, owner) do
-          fact when is_struct(fact, Fact) or is_struct(fact, FactRef) ->
-            edge_keys
-            |> Stream.filter(fn {from, _to} -> from == owner end)
-            |> Stream.map(fn {from, to} ->
+      owners = Map.get(graph.edge_index, label, %{})
+
+      case :maps.next(:maps.iterator(owners)) do
+        :none ->
+          []
+
+        {first, _, _} ->
+          from_facts? = fact_owner?(graph, first)
+
+          owners
+          |> dispatch_map_entries()
+          |> Stream.filter(fn {owner, _keys} -> fact_owner?(graph, owner) == from_facts? end)
+          |> Stream.flat_map(fn {_owner, keys} ->
+            Stream.map(keys, fn {from, to} ->
               %{fact_hash: from, node_hash: to, activation_kind: label}
             end)
-
-          _ ->
-            []
-        end
-      end)
+          end)
+      end
     end)
+  end
+
+  defp fact_owner?(graph, owner) do
+    vertex = Map.get(graph.vertices, owner)
+    is_struct(vertex, Fact) or is_struct(vertex, FactRef)
   end
 
   # Use the map iterator explicitly: selecting a prefix must not first materialize
@@ -4979,27 +5005,50 @@ defmodule Runic.Workflow do
     selected = if limit == :infinity, do: descriptors, else: Stream.take(descriptors, limit)
 
     selected
-    |> Enum.reduce({workflow, []}, fn descriptor, {wrk, runnables} ->
-      # Earlier skip/defer reducers can consume other activations from this snapshot.
-      pending? =
-        wrk.graph.edges
-        |> Map.get({descriptor.fact_hash, descriptor.node_hash}, %{})
-        |> Map.has_key?(descriptor.activation_kind)
+    |> Enum.reduce({workflow, []}, &prepare_descriptor/2)
+    |> then(fn {wrk, runnables} -> {wrk, Enum.reverse(runnables)} end)
+  end
 
-      if pending? do
-        node = Map.fetch!(wrk.graph.vertices, descriptor.node_hash)
-        fact = Map.fetch!(wrk.graph.vertices, descriptor.fact_hash)
+  @doc false
+  def prepare_one(workflow) do
+    workflow = Runic.Workflow.Batch.validate!(workflow)
 
-        case Invokable.prepare(node, wrk, fact) do
-          {:ok, runnable} -> {wrk, [runnable | runnables]}
-          {:skip, reducer_fn} -> {reducer_fn.(wrk), runnables}
-          {:defer, reducer_fn} -> {reducer_fn.(wrk), runnables}
-        end
-      else
-        {wrk, runnables}
+    workflow
+    |> activation_descriptors()
+    |> Enum.reduce_while({workflow, []}, fn descriptor, acc ->
+      case prepare_descriptor(descriptor, acc, :arrival) do
+        {_, []} = next -> {:cont, next}
+        ready -> {:halt, ready}
       end
     end)
-    |> then(fn {wrk, runnables} -> {wrk, Enum.reverse(runnables)} end)
+  end
+
+  defp prepare_descriptor(descriptor, {wrk, runnables}, mode \\ :snapshot) do
+    # Earlier skip/defer reducers can consume other activations from this snapshot.
+    pending? =
+      wrk.graph.edges
+      |> Map.get({descriptor.fact_hash, descriptor.node_hash}, %{})
+      |> Map.has_key?(descriptor.activation_kind)
+
+    if pending? do
+      node = Map.fetch!(wrk.graph.vertices, descriptor.node_hash)
+      fact = Map.fetch!(wrk.graph.vertices, descriptor.fact_hash)
+
+      prepared =
+        if mode == :arrival and is_struct(node, Runic.Workflow.Join) do
+          Runic.Workflow.Join.prepare_arrival(node, wrk, fact)
+        else
+          Invokable.prepare(node, wrk, fact)
+        end
+
+      case prepared do
+        {:ok, runnable} -> {wrk, [runnable | runnables]}
+        {:skip, reducer_fn} -> {reducer_fn.(wrk), runnables}
+        {:defer, reducer_fn} -> {reducer_fn.(wrk), runnables}
+      end
+    else
+      {wrk, runnables}
+    end
   end
 
   @doc """
@@ -5373,17 +5422,62 @@ defmodule Runic.Workflow do
     end
   end
 
+  # The facts a join has received and not yet consumed, read from the `:joined`
+  # edge partition so that the join's other edges are not visited.
+  @doc false
+  def joined_edges(%__MODULE__{graph: graph} = workflow, join, fact) do
+    graph
+    |> Multigraph.in_edges(join, by: :joined)
+    |> Enum.filter(join_input_filter(workflow, join, fact))
+  end
+
+  @doc false
+  def joined_count(%__MODULE__{graph: graph}, join) do
+    graph.edge_index
+    |> Map.get(:joined, %{})
+    |> Map.get(Components.vertex_id_of(join), MapSet.new())
+    |> MapSet.size()
+  end
+
   # Only Call-containing joins acquire this input-root contract. Existing native
   # joins without a Call ancestor retain their prior producer-only selection.
   @doc false
   def join_input_filter(workflow, join, fact) do
-    if call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do
+    if calls?(workflow) and
+         call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do
       root = local_root_ancestor_hash(workflow, fact)
       &same_local_root?(workflow, &1.v1, root)
     else
       fn _ -> true end
     end
   end
+
+  # Connecting a Call draws one `:call_site` edge, so a graph without that edge
+  # partition has no Call and no join in it needs the ancestor walk.
+  @doc false
+  def mark_call_site(%__MODULE__{} = workflow, %Runic.Workflow.Call{output: output} = call),
+    do: draw_connection(workflow, call, output, :call_site)
+
+  # A snapshot from before the `:call_site` edge holds Calls without one.
+  @doc false
+  def mark_call_sites(%__MODULE__{graph: graph} = workflow) do
+    for %Runic.Workflow.Call{output: output} = call <- Multigraph.vertices(graph),
+        Multigraph.has_vertex?(graph, output),
+        reduce: Map.put(workflow, :call_sites_indexed?, true) do
+      marked -> mark_call_site(marked, call)
+    end
+  end
+
+  defp calls?(%{call_sites_indexed?: true, graph: %Multigraph{edge_index: index}}) do
+    case index do
+      %{call_site: sites} -> map_size(sites) > 0
+      _ -> false
+    end
+  end
+
+  # A raw workflow can bypass Runner.decode_snapshot/1. Without the index
+  # marker, use the original ancestor check even for newly composed joins.
+  defp calls?(_legacy), do: true
 
   defp call_flow_ancestor?(graph, nodes, seen), do: call_flow_ancestor?(graph, nodes, seen, :any)
   defp call_flow_ancestor?(_graph, [], _seen, _call_hash), do: false

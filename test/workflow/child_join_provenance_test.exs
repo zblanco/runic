@@ -31,6 +31,24 @@ defmodule Runic.Workflow.ChildJoinProvenanceTest do
     |> Workflow.enable_event_emission()
   end
 
+  test "a legacy raw workflow keeps Call contributions on the same input" do
+    workflow = emitting()
+    call = Workflow.get_component!(workflow, :call)
+    join = Enum.find(Multigraph.vertices(workflow.graph), &is_struct(&1, Join))
+
+    legacy =
+      workflow
+      |> Map.put(:graph, Multigraph.delete_edge(workflow.graph, call, call.output, :call_site))
+      |> Map.delete(:call_sites_indexed?)
+      |> :erlang.term_to_binary()
+      |> :erlang.binary_to_term([:safe])
+
+    root = Fact.new(value: :first)
+    select = Workflow.join_input_filter(legacy, join, root)
+    assert select.(%{v1: root})
+    refute select.(%{v1: Fact.new(value: :other)})
+  end
+
   for last <- [:call, :other] do
     test "own emitted contribution is suppressed when #{last} completes Join last, full and ref replay" do
       original = emitting()

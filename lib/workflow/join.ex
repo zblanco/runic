@@ -1,51 +1,74 @@
 defmodule Runic.Workflow.Join do
   alias Runic.Workflow.Components
-  defstruct [:hash, :joins]
+  defstruct [:hash, :joins, :required_count]
+
+  # The manual Worker can issue the receipt without copying earlier arrivals
+  # into the task. Finalize reads their current values after apply.
+  @doc false
+  def prepare_arrival(join, workflow, fact, snapshot \\ nil) do
+    context =
+      Runic.Workflow.CausalContext.new(
+        node_hash: join.hash,
+        input_fact: fact,
+        ancestry_depth: Runic.Workflow.ancestry_depth(workflow, fact),
+        hooks: Runic.Workflow.get_hooks(workflow, join.hash),
+        join_context: snapshot
+      )
+
+    {:ok, Runic.Workflow.Runnable.new(join, fact, context)}
+  end
+
+  @doc false
+  def satisfied_parents(_join, []), do: %{}
+
+  def satisfied_parents(join, edges) do
+    edges
+    |> Enum.reduce(%{}, fn edge, acc ->
+      Map.put_new(acc, elem(edge.v1.ancestry, 0), edge.v1)
+    end)
+    |> Map.take(join.joins)
+  end
+
+  # A saved Join or a manually constructed Join may predate the count.
+  @doc false
+  def required_count(%__MODULE__{required_count: count}) when is_integer(count), do: count
+  def required_count(%__MODULE__{joins: joins}), do: length(joins)
 
   def new(joins) when is_list(joins) do
-    %__MODULE__{joins: joins, hash: Components.fact_hash(joins)}
+    %__MODULE__{joins: joins, required_count: length(joins), hash: Components.fact_hash(joins)}
   end
 end
 
 defimpl Runic.Workflow.Coordinator, for: Runic.Workflow.Join do
   alias Runic.Workflow
   alias Runic.Workflow.Fact
+  alias Runic.Workflow.Join
   alias Runic.Workflow.Runnable
   alias Runic.Workflow.Private
   alias Runic.Workflow.Events.JoinCompleted
   alias Runic.Workflow.Events.JoinEdgeRelabeled
 
-  def finalize(%Runic.Workflow.Join{} = join, %Workflow{} = wf, %Runnable{
+  def finalize(%Join{} = join, %Workflow{} = wf, %Runnable{
         input_fact: fact,
         context: ctx
       }) do
-    join_order_weights =
-      join.joins
-      |> Enum.with_index()
-      |> Map.new()
+    # Only the coordinator can know whether this arrival completes the join.
+    # Do not rebuild the parent set for each partial arrival.
+    required = Join.required_count(join)
 
-    joined_edges =
-      wf.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(wf, join, fact))
+    if Workflow.joined_count(wf, join) < required do
+      {wf, []}
+    else
+      finish(join, wf, fact, ctx, required)
+    end
+  end
 
-    satisfied_by_parent =
-      joined_edges
-      |> Enum.reduce(%{}, fn edge, acc ->
-        parent_hash = elem(edge.v1.ancestry, 0)
+  defp finish(join, wf, fact, ctx, required) do
+    joined_edges = Workflow.joined_edges(wf, join, fact)
+    satisfied = Join.satisfied_parents(join, joined_edges)
 
-        if Map.has_key?(join_order_weights, parent_hash) and not Map.has_key?(acc, parent_hash) do
-          Map.put(acc, parent_hash, edge.v1)
-        else
-          acc
-        end
-      end)
-
-    can_complete = map_size(satisfied_by_parent) >= length(join.joins)
-
-    if can_complete do
-      contributions = Enum.map(join.joins, &Map.fetch!(satisfied_by_parent, &1))
+    if map_size(satisfied) == required do
+      contributions = Enum.map(join.joins, &Map.fetch!(satisfied, &1))
       collected_values = Enum.map(contributions, & &1.value)
 
       join_fact = Fact.new(value: collected_values, ancestry: {join.hash, fact.hash})

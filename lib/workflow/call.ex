@@ -166,6 +166,7 @@ defimpl Runic.Component, for: Runic.Workflow.Call do
     workflow
     |> Workflow.add_step(parent, call)
     |> Workflow.add_step(call, call.output)
+    |> Workflow.mark_call_site(call)
     |> Workflow.register_component(call)
   end
 

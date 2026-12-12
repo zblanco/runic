@@ -31,6 +31,20 @@ defmodule Runic.Workflow.CompactDispatchTest do
     assert Enum.uniq(sizes) |> length() == 1
   end
 
+  test "single preparation stops at the first ready activation" do
+    workflow = probe_workflow(100)
+    assert {^workflow, [runnable]} = Workflow.prepare_one(workflow)
+    assert_received {:prepared, hash, :probes}
+    assert hash == runnable.node.hash
+    refute_received {:prepared, _, _}
+
+    for mode <- [:skip, :defer] do
+      {updated, []} = Workflow.prepare_one(probe_workflow(3, mode))
+      assert updated.name == mode
+      refute Workflow.is_runnable?(updated)
+    end
+  end
+
   test "limited preparation invokes only the selected contexts and excludes in-flight work" do
     workflow = probe_workflow(100)
     descriptors = Workflow.activation_descriptors(workflow)
