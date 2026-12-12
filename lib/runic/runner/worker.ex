@@ -307,7 +307,7 @@ defmodule Runic.Runner.Worker do
       :ok ->
         execution_start =
           try do
-            Execution.start(state.workflow, input, opts)
+            Execution.start_buffered(state.workflow, input, opts)
           rescue
             error in [ArgumentError, Runic.Identity.CanonicalError] -> {:error, error}
           end

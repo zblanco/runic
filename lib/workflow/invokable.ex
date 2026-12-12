@@ -115,7 +115,9 @@ defprotocol Runic.Workflow.Invokable do
 
           workflow
           |> Workflow.log_fact(result_fact)
-          |> Workflow.draw_connection(node, result_fact, :produced)
+          |> Workflow.draw_connection(node, result_fact, :produced,
+            weight: Workflow.ancestry_depth(workflow, fact) + 1
+          )
           |> Workflow.mark_runnable_as_ran(node, fact)
           |> Workflow.prepare_next_runnables(node, result_fact)
         end
@@ -787,7 +789,7 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
   def prepare(%Join{} = join, %Workflow{} = workflow, %Fact{} = fact) do
     joined = Workflow.joined_edges(workflow, join, fact)
     satisfied = Join.satisfied_parents(join, joined)
-    required = length(join.joins)
+    required = Join.required_count(join)
     parent = elem(fact.ancestry, 0)
 
     complete =

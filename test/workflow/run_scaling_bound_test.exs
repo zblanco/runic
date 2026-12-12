@@ -84,6 +84,52 @@ defmodule Runic.Workflow.RunScalingBoundTest do
     end
   end
 
+  test "a default production weight does not reset the depth of a custom node" do
+    first = step(:first, &Function.identity/1)
+    custom = step(:custom, &Function.identity/1)
+    last = step(:last, &Function.identity/1)
+
+    workflow =
+      Workflow.new()
+      |> Workflow.add(first)
+      |> Workflow.add(custom, to: :first)
+      |> Workflow.add(last, to: :custom)
+      |> Workflow.react(1)
+
+    [parent] = Workflow.productions(workflow, :first)
+    fact = Fact.new(value: 1, ancestry: {custom.hash, parent.hash})
+
+    workflow =
+      workflow
+      |> Workflow.log_fact(fact)
+      |> Workflow.draw_connection(custom, fact, :produced)
+      |> Workflow.mark_runnable_as_ran(custom, parent)
+      |> Workflow.prepare_next_runnables(custom, fact)
+      |> Workflow.react()
+
+    [child] = Workflow.productions(workflow, :last)
+    assert Workflow.ancestry_depth(workflow, fact) == 2
+    assert Workflow.ancestry_depth(workflow, child) == 3
+  end
+
+  test "an accumulator initial state follows its own ancestry" do
+    require Runic
+    sum = Runic.accumulator(0, fn x, total -> x + total end, name: :sum)
+
+    workflow =
+      Workflow.new()
+      |> Workflow.add(step(:first, fn x -> x + 1 end))
+      |> Workflow.add(sum, to: :first)
+      |> Workflow.react_until_satisfied(9)
+
+    for label <- [:state_initiated, :state_produced] do
+      [%{v2: fact}] = Multigraph.out_edges(workflow.graph, sum, by: label)
+
+      assert Workflow.ancestry_depth(workflow, fact) ==
+               walked_depth(workflow.graph.vertices, fact)
+    end
+  end
+
   test "a fact without a recorded production walks to its nearest recorded ancestor" do
     workflow = Workflow.react_until_satisfied(chain(10), 1)
     [last] = Workflow.productions(workflow, :s10)
@@ -145,6 +191,17 @@ defmodule Runic.Workflow.RunScalingBoundTest do
     # One per step, and one per join arrival: the input and 39 two-parent joins.
     assert length(execution.outcomes) == 41 + 78
     assert Enum.all?(execution.outcomes, &(&1.kind == :completed))
+    assert Enum.map(execution.outcomes, & &1.sequence) == Enum.to_list(1..119)
+    assert execution.lineage == %{}
+  end
+
+  test "the join count also works with a saved Join that has no count" do
+    alias Runic.Workflow.Join
+
+    join = Join.new([:a, :b, :c])
+    assert Join.required_count(join) == 3
+    legacy = join |> Map.delete(:required_count) |> :erlang.term_to_binary()
+    assert Join.required_count(:erlang.binary_to_term(legacy, [:safe])) == 3
   end
 
   test "an execution scope leaves another input's work out" do
@@ -186,7 +243,10 @@ defmodule Runic.Workflow.RunScalingBoundTest do
     }
 
     assert [] = Multigraph.edges(legacy.graph, by: :call_site)
-    assert {:ok, restored} = legacy |> Runner.encode_snapshot() |> Runner.decode_snapshot()
+    legacy = Map.delete(legacy, :call_sites_indexed?)
+    snapshot = :erlang.term_to_binary({:runic_workflow_snapshot, 1, legacy})
+    assert {:ok, restored} = Runner.decode_snapshot(snapshot)
+    assert restored.call_sites_indexed?
     assert [_site] = Multigraph.edges(restored.graph, by: :call_site)
   end
 end

@@ -83,7 +83,9 @@ defmodule Runic.Workflow.Execution do
     quiescent?: false,
     persistence: %{status: :not_managed, event_cursor: nil, pending_events: 0},
     # Fact hashes already resolved against this scope's input. Private.
-    lineage: %{}
+    lineage: %{},
+    pending_outcomes: nil,
+    outcome_count: 0
   ]
 
   @doc false
@@ -105,6 +107,14 @@ defmodule Runic.Workflow.Execution do
      }, input_fact}
   end
 
+  # A workflow or Worker publishes outcomes only at observation boundaries.
+  # Keep the direct recorder eager for callers that inspect it after each input.
+  @doc false
+  def start_buffered(workflow, input, opts) do
+    {execution, fact} = start(workflow, input, opts)
+    {%{execution | pending_outcomes: []}, fact}
+  end
+
   @doc false
   @spec record(t() | nil, Workflow.t(), Runnable.t()) :: t() | nil
   def record(nil, _workflow, _runnable), do: nil
@@ -113,8 +123,8 @@ defmodule Runic.Workflow.Execution do
     {in_scope?, execution} = in_scope(execution, workflow, runnable.input_fact)
 
     if in_scope? do
-      outcome = Outcome.from_runnable(execution.id, runnable, length(execution.outcomes) + 1)
-      %{execution | outcomes: execution.outcomes ++ [outcome]}
+      outcome = Outcome.from_runnable(execution.id, runnable, execution.outcome_count + 1)
+      add_outcome(execution, outcome)
     else
       execution
     end
@@ -128,12 +138,26 @@ defmodule Runic.Workflow.Execution do
     {in_scope?, execution} = any_in_scope(execution, workflow, unit_runnables(unit))
 
     if in_scope? do
-      outcome = Outcome.uncertain(execution.id, unit, reason, length(execution.outcomes) + 1)
-      %{execution | outcomes: execution.outcomes ++ [outcome]}
+      outcome = Outcome.uncertain(execution.id, unit, reason, execution.outcome_count + 1)
+      add_outcome(execution, outcome)
     else
       execution
     end
   end
+
+  defp add_outcome(%{pending_outcomes: nil} = execution, outcome) do
+    %{execution | outcomes: execution.outcomes ++ [outcome], outcome_count: outcome.sequence}
+  end
+
+  defp add_outcome(%{pending_outcomes: pending} = execution, outcome) do
+    %{execution | pending_outcomes: [outcome | pending], outcome_count: outcome.sequence}
+  end
+
+  defp materialize(%{pending_outcomes: [_ | _] = pending} = execution) do
+    %{execution | outcomes: execution.outcomes ++ Enum.reverse(pending), pending_outcomes: []}
+  end
+
+  defp materialize(execution), do: execution
 
   @doc false
   @spec observe(t(), Workflow.t(), [term()], admission(), persistence()) :: t()
@@ -172,6 +196,7 @@ defmodule Runic.Workflow.Execution do
         true -> :quiescent
       end
 
+    execution = materialize(execution)
     failures = Enum.filter(execution.outcomes, &(&1.kind in [:failed, :skipped, :uncertain]))
 
     %{
@@ -182,6 +207,7 @@ defmodule Runic.Workflow.Execution do
         ready: ready,
         failures: failures,
         quiescent?: quiescent?,
+        lineage: if(quiescent?, do: %{}, else: execution.lineage),
         persistence: persistence,
         observed_at: System.monotonic_time(:millisecond)
     }
@@ -190,6 +216,8 @@ defmodule Runic.Workflow.Execution do
   @doc "Returns outcomes in observed order or stable consumer-selection order."
   @spec ordered_outcomes(t(), keyword()) :: [Outcome.t()]
   def ordered_outcomes(%__MODULE__{} = execution, opts \\ []) do
+    execution = materialize(execution)
+
     case Keyword.get(opts, :order, :observed) do
       :observed -> execution.outcomes
       :stable -> Enum.sort_by(execution.outcomes, &{&1.order_key, &1.sequence})

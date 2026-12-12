@@ -266,6 +266,7 @@ defmodule Runic.Workflow do
   @type t() :: %__MODULE__{
           name: String.t(),
           graph: Multigraph.t(),
+          call_sites_indexed?: boolean(),
           hash: Runic.Identity.t() | integer() | binary() | nil,
           # name -> component hash
           components: map(),
@@ -295,6 +296,7 @@ defmodule Runic.Workflow do
   defstruct name: nil,
             hash: nil,
             graph: nil,
+            call_sites_indexed?: true,
             components: %{},
             before_hooks: %{},
             after_hooks: %{},
@@ -3707,7 +3709,7 @@ defmodule Runic.Workflow do
       |> Keyword.put_new(:runnable_order, :stable)
       |> maybe_convert_deadline()
 
-    {execution, input_fact} = Execution.start(workflow, input, opts)
+    {execution, input_fact} = Execution.start_buffered(workflow, input, opts)
     emit_events = workflow.emit_events
     uncommitted_events = workflow.uncommitted_events
 
@@ -4704,9 +4706,8 @@ defmodule Runic.Workflow do
   Replaces generation counter for causal ordering. A fact with no ancestry
   (root input) has depth 0. Each causal step adds 1 to the depth.
 
-  The edge that records a production carries the produced fact's depth as its
-  weight, so a recorded fact resolves in constant time. A fact with no recorded
-  production walks to its nearest recorded ancestor.
+  A production edge can record depth as its weight. When the weight is
+  ambiguous, follow the fact's parent to the nearest recorded ancestor.
 
   ## Examples
 
@@ -4738,16 +4739,17 @@ defmodule Runic.Workflow do
     end
   end
 
-  # A production edge is drawn with the produced fact's causal depth as its
-  # weight. A weight below one is an unrecorded depth from an older event.
-  @production_labels [:produced, :state_produced, :state_initiated, :reduced, :fan_out]
+  # Multigraph defaults to 1 when a custom node omits the depth. An initial
+  # accumulator state uses the triggering input's depth but has its own parent.
+  # In both cases only the ancestry link establishes the depth.
+  @production_labels [:produced, :state_produced, :reduced, :fan_out]
 
   defp recorded_depth(graph, producer_hash, fact_hash) do
     graph
     |> Multigraph.edges(producer_hash, fact_hash)
     |> Enum.find_value(fn
       %{label: label, weight: weight}
-      when label in @production_labels and is_integer(weight) and weight > 0 ->
+      when label in @production_labels and is_integer(weight) and weight > 1 ->
         weight
 
       _edge ->
@@ -4913,32 +4915,39 @@ defmodule Runic.Workflow do
   snapshot and retains it until released; it is a local selection tool, not a
   transport envelope. Create a new stream after applying results or composing nodes.
 
-  Only active edge partitions are visited, excluding retained production/history
-  edges. Runic's directed activation edges originate at Fact or FactRef vertices.
-  Resolve FactRef inputs before preparation, as for the eager dispatch API. Selecting
-  only that endpoint avoids duplicate visits without a frontier-sized dedup set.
+  Only active edge partitions are visited. Resolve FactRef inputs before
+  preparation, as for the eager dispatch API. Each partition is indexed at both
+  ends. Visit the side of the first entry so that selecting one activation
+  does not scan the other endpoints of a wide fan-out or join.
   """
   @spec activation_descriptors(t()) :: Enumerable.t()
   def activation_descriptors(%__MODULE__{graph: graph}) do
     [:runnable, :matchable]
     |> Stream.flat_map(fn label ->
-      graph.edge_index
-      |> Map.get(label, %{})
-      |> dispatch_map_entries()
-      |> Stream.flat_map(fn {owner, edge_keys} ->
-        case Map.get(graph.vertices, owner) do
-          fact when is_struct(fact, Fact) or is_struct(fact, FactRef) ->
-            edge_keys
-            |> Stream.filter(fn {from, _to} -> from == owner end)
-            |> Stream.map(fn {from, to} ->
+      owners = Map.get(graph.edge_index, label, %{})
+
+      case :maps.next(:maps.iterator(owners)) do
+        :none ->
+          []
+
+        {first, _, _} ->
+          from_facts? = fact_owner?(graph, first)
+
+          owners
+          |> dispatch_map_entries()
+          |> Stream.filter(fn {owner, _keys} -> fact_owner?(graph, owner) == from_facts? end)
+          |> Stream.flat_map(fn {_owner, keys} ->
+            Stream.map(keys, fn {from, to} ->
               %{fact_hash: from, node_hash: to, activation_kind: label}
             end)
-
-          _ ->
-            []
-        end
-      end)
+          end)
+      end
     end)
+  end
+
+  defp fact_owner?(graph, owner) do
+    vertex = Map.get(graph.vertices, owner)
+    is_struct(vertex, Fact) or is_struct(vertex, FactRef)
   end
 
   # Use the map iterator explicitly: selecting a prefix must not first materialize
@@ -5434,7 +5443,7 @@ defmodule Runic.Workflow do
   # joins without a Call ancestor retain their prior producer-only selection.
   @doc false
   def join_input_filter(workflow, join, fact) do
-    if calls?(workflow.graph) and
+    if calls?(workflow) and
          call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do
       root = local_root_ancestor_hash(workflow, fact)
       &same_local_root?(workflow, &1.v1, root)
@@ -5454,17 +5463,21 @@ defmodule Runic.Workflow do
   def mark_call_sites(%__MODULE__{graph: graph} = workflow) do
     for %Runic.Workflow.Call{output: output} = call <- Multigraph.vertices(graph),
         Multigraph.has_vertex?(graph, output),
-        reduce: workflow do
+        reduce: Map.put(workflow, :call_sites_indexed?, true) do
       marked -> mark_call_site(marked, call)
     end
   end
 
-  defp calls?(%Multigraph{edge_index: index}) do
+  defp calls?(%{call_sites_indexed?: true, graph: %Multigraph{edge_index: index}}) do
     case index do
       %{call_site: sites} -> map_size(sites) > 0
       _ -> false
     end
   end
+
+  # A raw workflow can bypass Runner.decode_snapshot/1. Without the index
+  # marker, use the original ancestor check even for newly composed joins.
+  defp calls?(_legacy), do: true
 
   defp call_flow_ancestor?(graph, nodes, seen), do: call_flow_ancestor?(graph, nodes, seen, :any)
   defp call_flow_ancestor?(_graph, [], _seen, _call_hash), do: false

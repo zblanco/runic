@@ -1,6 +1,6 @@
 defmodule Runic.Workflow.Join do
   alias Runic.Workflow.Components
-  defstruct [:hash, :joins]
+  defstruct [:hash, :joins, :required_count]
 
   # The manual Worker can issue the receipt without copying earlier arrivals
   # into the task. Finalize reads their current values after apply.
@@ -29,8 +29,13 @@ defmodule Runic.Workflow.Join do
     |> Map.take(join.joins)
   end
 
+  # A saved Join or a manually constructed Join may predate the count.
+  @doc false
+  def required_count(%__MODULE__{required_count: count}) when is_integer(count), do: count
+  def required_count(%__MODULE__{joins: joins}), do: length(joins)
+
   def new(joins) when is_list(joins) do
-    %__MODULE__{joins: joins, hash: Components.fact_hash(joins)}
+    %__MODULE__{joins: joins, required_count: length(joins), hash: Components.fact_hash(joins)}
   end
 end
 
@@ -49,7 +54,7 @@ defimpl Runic.Workflow.Coordinator, for: Runic.Workflow.Join do
       }) do
     # Only the coordinator can know whether this arrival completes the join.
     # Do not rebuild the parent set for each partial arrival.
-    required = length(join.joins)
+    required = Join.required_count(join)
 
     if Workflow.joined_count(wf, join) < required do
       {wf, []}

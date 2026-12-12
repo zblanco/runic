@@ -18,8 +18,14 @@ explicitly. A merge to `main` is not a published Hex release.
   Call skips the Call-ancestor walk. An execution scope remembers the lineage
   it has resolved. A Join reads its earlier arrivals only when it can complete.
   Connecting a Call draws a `:call_site` edge; a snapshot saved before this
-  edge gains it on decode. `Runic.Workflow.Execution` has a private `lineage`
-  field.
+  edge gains it on decode. A raw legacy workflow without the index marker
+  still checks Call ancestry. Limited dispatch visits one side of the
+  activation index, starting at its first entry. `Runic.Workflow.Execution` has a private `lineage`
+  field. Completed observations release the lineage cache. A Worker and
+  `Workflow.execute/3` collect outcomes in constant time per insertion and
+  publish them in acceptance order. Joins cache their parent count and
+  still accept older snapshots. For an implicit edge weight or an
+  accumulator's initial state, follow the fact's own ancestry.
 - **Breaking:** generated workflow identities now use versioned,
   domain-separated SHA-256 `%Runic.Identity{}` values instead of integer
   `phash2` hashes. This affects component, connection, workflow artifact, Fact,
