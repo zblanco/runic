@@ -9,7 +9,11 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ### Changed
 
-- The cost of a run no longer grows with the square of workflow size. A Fact's
+- Check for overlapping target paths by sorting assignments for each input
+  port and comparing adjacent paths.
+- Manual Workers can opt into `prepare_one: true` to prepare a single ready
+  activation per step with the default scheduler and unspecified order.
+- Reduce repeated work in joined chains and wide workflows. A Fact's
   causal depth is read from its production edge. A Join in a workflow without a
   Call skips the Call-ancestor walk. An execution scope remembers the lineage
   it has resolved. A Join reads its earlier arrivals only when it can complete.

@@ -1163,27 +1163,24 @@ defmodule Runic.Workflow do
 
   defp validate_target_paths!(resolved) do
     resolved
-    |> Enum.group_by(& &1.connection.target_port)
-    |> Enum.each(fn {port, port_connections} ->
-      indexed_connections = Enum.with_index(port_connections)
-
-      for {left, left_index} <- indexed_connections,
-          {right, right_index} <- indexed_connections,
-          left_index < right_index,
-          paths_overlap?(left.connection.target_path, right.connection.target_path) do
-        raise ArgumentError,
-              "target port #{inspect(port)} has overlapping assignments at #{inspect(left.connection.target_path)} and #{inspect(right.connection.target_path)}"
-      end
+    |> Enum.group_by(& &1.connection.target_port, & &1.connection.target_path)
+    |> Enum.each(fn {port, paths} ->
+      # In list order a path precedes all its descendants. If it overlaps
+      # any other assignment, it must overlap its immediate successor.
+      paths |> Enum.sort() |> check_adjacent_paths!(port)
     end)
   end
 
-  defp paths_overlap?([], _path), do: true
-  defp paths_overlap?(_path, []), do: true
+  defp check_adjacent_paths!([left, right | _] = paths, port) do
+    if List.starts_with?(right, left) do
+      raise ArgumentError,
+            "target port #{inspect(port)} has overlapping assignments at #{inspect(left)} and #{inspect(right)}"
+    end
 
-  defp paths_overlap?(left, right) do
-    prefix_length = min(length(left), length(right))
-    Enum.take(left, prefix_length) == Enum.take(right, prefix_length)
+    check_adjacent_paths!(tl(paths), port)
   end
+
+  defp check_adjacent_paths!(_paths, _port), do: :ok
 
   defp validate_connection_types!(
          producer,
@@ -4652,7 +4649,8 @@ defmodule Runic.Workflow do
   """
   @spec is_runnable?(Runic.Workflow.t()) :: boolean()
   def is_runnable?(%__MODULE__{graph: graph}) do
-    not Enum.empty?(Multigraph.edges(graph, by: [:runnable, :matchable]))
+    map_size(Map.get(graph.edge_index, :runnable, %{})) > 0 or
+      map_size(Map.get(graph.edge_index, :matchable, %{})) > 0
   end
 
   @doc """
@@ -4998,27 +4996,50 @@ defmodule Runic.Workflow do
     selected = if limit == :infinity, do: descriptors, else: Stream.take(descriptors, limit)
 
     selected
-    |> Enum.reduce({workflow, []}, fn descriptor, {wrk, runnables} ->
-      # Earlier skip/defer reducers can consume other activations from this snapshot.
-      pending? =
-        wrk.graph.edges
-        |> Map.get({descriptor.fact_hash, descriptor.node_hash}, %{})
-        |> Map.has_key?(descriptor.activation_kind)
+    |> Enum.reduce({workflow, []}, &prepare_descriptor/2)
+    |> then(fn {wrk, runnables} -> {wrk, Enum.reverse(runnables)} end)
+  end
 
-      if pending? do
-        node = Map.fetch!(wrk.graph.vertices, descriptor.node_hash)
-        fact = Map.fetch!(wrk.graph.vertices, descriptor.fact_hash)
+  @doc false
+  def prepare_one(workflow) do
+    workflow = Runic.Workflow.Batch.validate!(workflow)
 
-        case Invokable.prepare(node, wrk, fact) do
-          {:ok, runnable} -> {wrk, [runnable | runnables]}
-          {:skip, reducer_fn} -> {reducer_fn.(wrk), runnables}
-          {:defer, reducer_fn} -> {reducer_fn.(wrk), runnables}
-        end
-      else
-        {wrk, runnables}
+    workflow
+    |> activation_descriptors()
+    |> Enum.reduce_while({workflow, []}, fn descriptor, acc ->
+      case prepare_descriptor(descriptor, acc, :arrival) do
+        {_, []} = next -> {:cont, next}
+        ready -> {:halt, ready}
       end
     end)
-    |> then(fn {wrk, runnables} -> {wrk, Enum.reverse(runnables)} end)
+  end
+
+  defp prepare_descriptor(descriptor, {wrk, runnables}, mode \\ :snapshot) do
+    # Earlier skip/defer reducers can consume other activations from this snapshot.
+    pending? =
+      wrk.graph.edges
+      |> Map.get({descriptor.fact_hash, descriptor.node_hash}, %{})
+      |> Map.has_key?(descriptor.activation_kind)
+
+    if pending? do
+      node = Map.fetch!(wrk.graph.vertices, descriptor.node_hash)
+      fact = Map.fetch!(wrk.graph.vertices, descriptor.fact_hash)
+
+      prepared =
+        if mode == :arrival and is_struct(node, Runic.Workflow.Join) do
+          Runic.Workflow.Join.prepare_arrival(node, wrk, fact)
+        else
+          Invokable.prepare(node, wrk, fact)
+        end
+
+      case prepared do
+        {:ok, runnable} -> {wrk, [runnable | runnables]}
+        {:skip, reducer_fn} -> {reducer_fn.(wrk), runnables}
+        {:defer, reducer_fn} -> {reducer_fn.(wrk), runnables}
+      end
+    else
+      {wrk, runnables}
+    end
   end
 
   @doc """

@@ -98,6 +98,37 @@ defmodule Runic.Workflow.RunScalingBoundTest do
     assert Workflow.ancestry_depth(workflow, Fact.new(value: 1, ancestry: {:n, :missing})) == 1
   end
 
+  test "validating many target paths on the same input avoids pairwise comparisons" do
+    workflow = Workflow.add(Workflow.new(), step(:input, fn value -> value end))
+    target = step(:target, fn value -> value end)
+
+    paths = fn n ->
+      for i <- 1..n, do: [from: {:input, :out}, to: :in, target_path: [:payload, i]]
+    end
+
+    assert growth(paths, &Workflow.add(workflow, target, connections: &1)) < 6
+  end
+
+  test "one-at-a-time dispatch completes a wide join with bounded preparation cost" do
+    assert growth(&fan_in/1, fn workflow ->
+             completed = workflow |> Workflow.plan_eagerly(1) |> drain_one()
+             refute Workflow.is_runnable?(completed)
+             assert [count] = Workflow.raw_productions(completed, :collect)
+             assert count in [60, 240]
+           end) < 7
+  end
+
+  defp drain_one(workflow) do
+    case Workflow.prepare_one(workflow) do
+      {done, []} ->
+        done
+
+      {pending, [unit]} ->
+        result = Runic.Workflow.Invokable.execute(unit.node, unit)
+        drain_one(Workflow.apply_runnable(pending, result))
+    end
+  end
+
   test "a run grows linearly with the depth of a joined chain" do
     assert growth(&chain/1, &Workflow.react_until_satisfied(&1, 1)) < 6
   end
