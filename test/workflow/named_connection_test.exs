@@ -361,13 +361,21 @@ defmodule Runic.Workflow.NamedConnectionTest do
 
       workflow = Workflow.new() |> Workflow.add(first) |> Workflow.add(second)
 
-      assert_raise ArgumentError, ~r/overlapping assignments/, fn ->
-        Workflow.add(workflow, consumer,
-          connections: [
-            [from: {:first, :out}, to: :in, target_path: [:value]],
-            [from: {:second, :out}, to: :in, target_path: [:value, :nested]]
-          ]
-        )
+      for {left, right} <- [
+            {[:value], [:value, :nested]},
+            {["key", 1], ["key"]},
+            {[0], [0]},
+            {[], [:x]}
+          ] do
+        assert_raise ArgumentError, ~r/overlapping assignments/, fn ->
+          Workflow.add(workflow, consumer,
+            connections: [
+              [from: {:first, :out}, to: :in, target_path: left],
+              [from: {:first, :out}, to: :in, target_path: [:unrelated]],
+              [from: {:second, :out}, to: :in, target_path: right]
+            ]
+          )
+        end
       end
     end
 

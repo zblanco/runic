@@ -115,7 +115,9 @@ defprotocol Runic.Workflow.Invokable do
 
           workflow
           |> Workflow.log_fact(result_fact)
-          |> Workflow.draw_connection(node, result_fact, :produced)
+          |> Workflow.draw_connection(node, result_fact, :produced,
+            weight: Workflow.ancestry_depth(workflow, fact) + 1
+          )
           |> Workflow.mark_runnable_as_ran(node, fact)
           |> Workflow.prepare_next_runnables(node, result_fact)
         end
@@ -705,8 +707,7 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
   alias Runic.Workflow.{
     Fact,
     Join,
-    Runnable,
-    CausalContext
+    Runnable
   }
 
   alias Runic.Workflow.Events.{JoinFactReceived, ActivationConsumed}
@@ -728,11 +729,7 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
       |> Enum.with_index()
       |> Map.new()
 
-    joined_edges =
-      workflow.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(workflow, join, fact))
+    joined_edges = Workflow.joined_edges(workflow, join, fact)
 
     possible_priors_by_parent =
       joined_edges
@@ -790,69 +787,28 @@ defimpl Runic.Workflow.Invokable, for: Runic.Workflow.Join do
   end
 
   def prepare(%Join{} = join, %Workflow{} = workflow, %Fact{} = fact) do
-    join_order_weights =
-      join.joins
-      |> Enum.with_index()
-      |> Map.new()
+    joined = Workflow.joined_edges(workflow, join, fact)
+    satisfied = Join.satisfied_parents(join, joined)
+    required = Join.required_count(join)
+    parent = elem(fact.ancestry, 0)
 
-    # Get current join state from graph
-    joined_edges =
-      workflow.graph
-      |> Multigraph.in_edges(join)
-      |> Enum.filter(&(&1.label == :joined))
-      |> Enum.filter(Workflow.join_input_filter(workflow, join, fact))
+    complete =
+      map_size(satisfied) == required or
+        (map_size(satisfied) + 1 == required and not Map.has_key?(satisfied, parent) and
+           parent in join.joins)
 
-    # Collect satisfied facts by parent
-    satisfied_by_parent =
-      joined_edges
-      |> Enum.reduce(%{}, fn edge, acc ->
-        parent_hash = elem(edge.v1.ancestry, 0)
-
-        if Map.has_key?(join_order_weights, parent_hash) and not Map.has_key?(acc, parent_hash) do
-          Map.put(acc, parent_hash, edge.v1)
-        else
-          acc
-        end
-      end)
-
-    # Check if adding this fact would complete the join
-    current_fact_parent = elem(fact.ancestry, 0)
-
-    satisfied_with_current =
-      if Map.has_key?(join_order_weights, current_fact_parent) do
-        Map.put(satisfied_by_parent, current_fact_parent, fact)
-      else
-        satisfied_by_parent
+    values =
+      if complete do
+        current = Map.put(satisfied, parent, fact)
+        Enum.map(join.joins, &Map.fetch!(current, &1).value)
       end
 
-    would_complete = map_size(satisfied_with_current) >= length(join.joins)
-
-    # Collect values in order if would complete
-    collected_values =
-      if would_complete do
-        join.joins
-        |> Enum.map(&Map.get(satisfied_with_current, &1))
-        |> Enum.reject(&is_nil/1)
-        |> Enum.map(& &1.value)
-      else
-        nil
-      end
-
-    context =
-      CausalContext.new(
-        node_hash: join.hash,
-        input_fact: fact,
-        ancestry_depth: Workflow.ancestry_depth(workflow, fact),
-        hooks: Workflow.get_hooks(workflow, join.hash),
-        join_context: %{
-          joins: join.joins,
-          satisfied: satisfied_by_parent,
-          would_complete: would_complete,
-          values: collected_values
-        }
-      )
-
-    {:ok, Runnable.new(join, fact, context)}
+    Join.prepare_arrival(join, workflow, fact, %{
+      joins: join.joins,
+      satisfied: satisfied,
+      would_complete: complete,
+      values: values
+    })
   end
 
   def execute(%Join{} = _join, %Runnable{input_fact: fact, context: ctx} = runnable) do

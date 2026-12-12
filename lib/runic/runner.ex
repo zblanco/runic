@@ -115,6 +115,11 @@ defmodule Runic.Runner do
   - `:dispatch_mode` - Controls when ready work is dispatched. Use
     `:automatic` (default) for normal execution or `:manual` to dispatch one
     scheduler unit at a time with `step/2`.
+  - `:prepare_one` - In manual mode, prepare only the next ready activation.
+    Order is unspecified. A Join records the arrival without a speculative
+    join context. The coordinator checks completion after each arrival.
+    Defaults to false. Automatic dispatch, custom schedulers, explicit ordering
+    and runnable transforms keep full candidate preparation.
   - `:owner` - `:background` (default) lets the workflow outlive its caller.
     A local PID selects owned execution: owner death cancels the Worker and
     its native work without persistence. Owned Workers are not restarted
@@ -624,7 +629,9 @@ defmodule Runic.Runner do
   end
 
   defp normalize_snapshot_workflow(workflow) do
-    Map.put(workflow, :run_context, %{})
+    workflow
+    |> Map.put(:run_context, %{})
+    |> Workflow.mark_call_sites()
   end
 
   @doc """

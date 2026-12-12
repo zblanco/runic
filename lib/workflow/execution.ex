@@ -21,7 +21,7 @@ defmodule Runic.Workflow.Execution do
   alias Runic.Identity
   alias Runic.Workflow
 
-  alias Runic.Workflow.{Fact, Runnable}
+  alias Runic.Workflow.{Fact, FactRef, Runnable}
 
   alias Runic.Workflow.Execution.Outcome
 
@@ -81,7 +81,11 @@ defmodule Runic.Workflow.Execution do
     outcomes: [],
     failures: [],
     quiescent?: false,
-    persistence: %{status: :not_managed, event_cursor: nil, pending_events: 0}
+    persistence: %{status: :not_managed, event_cursor: nil, pending_events: 0},
+    # Fact hashes already resolved against this scope's input. Private.
+    lineage: %{},
+    pending_outcomes: nil,
+    outcome_count: 0
   ]
 
   @doc false
@@ -103,14 +107,24 @@ defmodule Runic.Workflow.Execution do
      }, input_fact}
   end
 
+  # A workflow or Worker publishes outcomes only at observation boundaries.
+  # Keep the direct recorder eager for callers that inspect it after each input.
+  @doc false
+  def start_buffered(workflow, input, opts) do
+    {execution, fact} = start(workflow, input, opts)
+    {%{execution | pending_outcomes: []}, fact}
+  end
+
   @doc false
   @spec record(t() | nil, Workflow.t(), Runnable.t()) :: t() | nil
   def record(nil, _workflow, _runnable), do: nil
 
   def record(%__MODULE__{} = execution, %Workflow{} = workflow, %Runnable{} = runnable) do
-    if same_root?(workflow, runnable.input_fact, execution.input_fact_id) do
-      outcome = Outcome.from_runnable(execution.id, runnable, length(execution.outcomes) + 1)
-      %{execution | outcomes: execution.outcomes ++ [outcome]}
+    {in_scope?, execution} = in_scope(execution, workflow, runnable.input_fact)
+
+    if in_scope? do
+      outcome = Outcome.from_runnable(execution.id, runnable, execution.outcome_count + 1)
+      add_outcome(execution, outcome)
     else
       execution
     end
@@ -121,16 +135,29 @@ defmodule Runic.Workflow.Execution do
   def record_uncertain(nil, _workflow, _unit, _reason), do: nil
 
   def record_uncertain(%__MODULE__{} = execution, %Workflow{} = workflow, unit, reason) do
-    if Enum.any?(
-         unit_runnables(unit),
-         &same_root?(workflow, &1.input_fact, execution.input_fact_id)
-       ) do
-      outcome = Outcome.uncertain(execution.id, unit, reason, length(execution.outcomes) + 1)
-      %{execution | outcomes: execution.outcomes ++ [outcome]}
+    {in_scope?, execution} = any_in_scope(execution, workflow, unit_runnables(unit))
+
+    if in_scope? do
+      outcome = Outcome.uncertain(execution.id, unit, reason, execution.outcome_count + 1)
+      add_outcome(execution, outcome)
     else
       execution
     end
   end
+
+  defp add_outcome(%{pending_outcomes: nil} = execution, outcome) do
+    %{execution | outcomes: execution.outcomes ++ [outcome], outcome_count: outcome.sequence}
+  end
+
+  defp add_outcome(%{pending_outcomes: pending} = execution, outcome) do
+    %{execution | pending_outcomes: [outcome | pending], outcome_count: outcome.sequence}
+  end
+
+  defp materialize(%{pending_outcomes: [_ | _] = pending} = execution) do
+    %{execution | outcomes: execution.outcomes ++ Enum.reverse(pending), pending_outcomes: []}
+  end
+
+  defp materialize(execution), do: execution
 
   @doc false
   @spec observe(t(), Workflow.t(), [term()], admission(), persistence()) :: t()
@@ -141,23 +168,23 @@ defmodule Runic.Workflow.Execution do
         admission,
         persistence
       ) do
-    active =
-      active_units
-      |> Enum.filter(fn unit ->
-        Enum.any?(
-          unit_runnables(unit),
-          &same_root?(workflow, &1.input_fact, execution.input_fact_id)
-        )
+    {active, execution} =
+      Enum.flat_map_reduce(active_units, execution, fn unit, execution ->
+        {in_scope?, execution} = any_in_scope(execution, workflow, unit_runnables(unit))
+        {if(in_scope?, do: [unit_descriptor(unit)], else: []), execution}
       end)
-      |> Enum.map(&unit_descriptor/1)
-      |> Enum.sort_by(& &1.order_key)
 
-    ready =
+    active = Enum.sort_by(active, & &1.order_key)
+
+    {ready, execution} =
       workflow
       |> Workflow.next_runnables()
-      |> Enum.filter(fn {_node, fact} -> same_root?(workflow, fact, execution.input_fact_id) end)
-      |> Enum.map(fn {node, fact} -> ready_descriptor(workflow, node, fact) end)
-      |> Enum.sort_by(& &1.order_key)
+      |> Enum.flat_map_reduce(execution, fn {node, fact}, execution ->
+        {in_scope?, execution} = in_scope(execution, workflow, fact)
+        {if(in_scope?, do: [ready_descriptor(workflow, node, fact)], else: []), execution}
+      end)
+
+    ready = Enum.sort_by(ready, & &1.order_key)
 
     quiescent? = active == [] and (admission == :stopped or ready == [])
 
@@ -169,6 +196,7 @@ defmodule Runic.Workflow.Execution do
         true -> :quiescent
       end
 
+    execution = materialize(execution)
     failures = Enum.filter(execution.outcomes, &(&1.kind in [:failed, :skipped, :uncertain]))
 
     %{
@@ -179,6 +207,7 @@ defmodule Runic.Workflow.Execution do
         ready: ready,
         failures: failures,
         quiescent?: quiescent?,
+        lineage: if(quiescent?, do: %{}, else: execution.lineage),
         persistence: persistence,
         observed_at: System.monotonic_time(:millisecond)
     }
@@ -187,6 +216,8 @@ defmodule Runic.Workflow.Execution do
   @doc "Returns outcomes in observed order or stable consumer-selection order."
   @spec ordered_outcomes(t(), keyword()) :: [Outcome.t()]
   def ordered_outcomes(%__MODULE__{} = execution, opts \\ []) do
+    execution = materialize(execution)
+
     case Keyword.get(opts, :order, :observed) do
       :observed -> execution.outcomes
       :stable -> Enum.sort_by(execution.outcomes, &{&1.order_key, &1.sequence})
@@ -239,8 +270,50 @@ defmodule Runic.Workflow.Execution do
     raise ArgumentError, "expected :execution_id to be a Runic.Identity, got: #{inspect(other)}"
   end
 
-  defp same_root?(workflow, fact, root_id) do
-    Workflow.root_ancestor_hash(workflow, fact) == root_id
+  defp any_in_scope(execution, workflow, runnables) do
+    Enum.reduce_while(runnables, {false, execution}, fn runnable, {_found, execution} ->
+      case in_scope(execution, workflow, runnable.input_fact) do
+        {true, execution} -> {:halt, {true, execution}}
+        {false, execution} -> {:cont, {false, execution}}
+      end
+    end)
+  end
+
+  # Reports whether a fact descends from this scope's input, as
+  # `Workflow.root_ancestor_hash/2` does. A resolved fact is remembered, so a
+  # later fact walks only to its nearest resolved ancestor. A chain that leaves
+  # the graph is not remembered, because its missing ancestor can still arrive.
+  defp in_scope(%__MODULE__{lineage: lineage, input_fact_id: root} = execution, workflow, fact) do
+    case resolve_scope(workflow.graph.vertices, fact, root, lineage, []) do
+      {:unknown, _path} ->
+        {false, execution}
+
+      {in_scope?, []} ->
+        {in_scope?, execution}
+
+      {in_scope?, path} ->
+        {in_scope?,
+         %{execution | lineage: Enum.reduce(path, lineage, &Map.put(&2, &1, in_scope?))}}
+    end
+  end
+
+  defp resolve_scope(_vertices, %{ancestry: nil, hash: hash}, root, _lineage, path),
+    do: {hash == root, path}
+
+  defp resolve_scope(vertices, %{ancestry: {_producer, parent}, hash: hash}, root, lineage, path) do
+    case lineage do
+      %{^hash => in_scope?} ->
+        {in_scope?, path}
+
+      _unresolved ->
+        case Map.get(vertices, parent) do
+          parent_fact when is_struct(parent_fact, Fact) or is_struct(parent_fact, FactRef) ->
+            resolve_scope(vertices, parent_fact, root, lineage, [hash | path])
+
+          _missing ->
+            {:unknown, path}
+        end
+    end
   end
 
   defp ready_descriptor(workflow, node, fact) do

@@ -108,6 +108,7 @@ defmodule Runic.Runner.Worker do
     :scheduler_opts,
     :scheduler_state,
     :runnable_order,
+    prepare_one: false,
     dispatch_mode: :automatic,
     status: :idle,
     admission_causes: [],
@@ -223,6 +224,14 @@ defmodule Runic.Runner.Worker do
       )
 
     scheduler_state = init_scheduler(scheduler, scheduler_opts)
+    mode = dispatch_mode(opts)
+    order = Keyword.get(opts, :runnable_order)
+
+    # Ordering, transforms and custom schedulers can require all candidates.
+    prepare_one =
+      Keyword.get(opts, :prepare_one) == true and mode == :manual and
+        scheduler == Runic.Runner.Scheduler.Default and is_nil(order) and
+        is_nil(Map.get(hooks, :transform_runnables))
 
     {:ok, task_scope} =
       Runic.TaskScope.start(
@@ -257,8 +266,9 @@ defmodule Runic.Runner.Worker do
       scheduler: scheduler,
       scheduler_opts: scheduler_opts,
       scheduler_state: scheduler_state,
-      runnable_order: Keyword.get(opts, :runnable_order),
-      dispatch_mode: dispatch_mode(opts),
+      runnable_order: order,
+      prepare_one: prepare_one,
+      dispatch_mode: mode,
       hooks: hooks,
       promise_opts: promise_opts
     }
@@ -297,7 +307,7 @@ defmodule Runic.Runner.Worker do
       :ok ->
         execution_start =
           try do
-            Execution.start(state.workflow, input, opts)
+            Execution.start_buffered(state.workflow, input, opts)
           rescue
             error in [ArgumentError, Runic.Identity.CanonicalError] -> {:error, error}
           end
@@ -478,13 +488,15 @@ defmodule Runic.Runner.Worker do
     end
   end
 
+  # The current execution is observed on read, on idle and before it is
+  # replaced. A manual checkpoint only needs to persist the event delta.
   def handle_call(:checkpoint, _from, state) do
     case do_checkpoint(state) do
       {:ok, state} ->
-        {:reply, :ok, store_current_execution_snapshot(state)}
+        {:reply, :ok, checkpoint_state(state)}
 
       {:error, reason, state} ->
-        {:reply, {:error, reason}, store_current_execution_snapshot(state)}
+        {:reply, {:error, reason}, checkpoint_state(state)}
     end
   end
 
@@ -948,6 +960,9 @@ defmodule Runic.Runner.Worker do
     if execution_snapshot(execution, state).quiescent?, do: :ok, else: :busy
   end
 
+  defp checkpoint_state(%{prepare_one: true, dispatch_mode: :manual} = state), do: state
+  defp checkpoint_state(state), do: store_current_execution_snapshot(state)
+
   defp execution_snapshot(execution, state) do
     admission = if state.admission_causes == [], do: :open, else: :stopped
 
@@ -1084,8 +1099,13 @@ defmodule Runic.Runner.Worker do
   defp dispatch_runnables(%__MODULE__{} = state), do: do_dispatch_runnables(state, :all)
   defp dispatch_one(%__MODULE__{} = state), do: do_dispatch_runnables(state, 1)
 
+  defp prepare_candidates(%{prepare_one: true, workflow: workflow}, 1),
+    do: Workflow.prepare_one(workflow)
+
+  defp prepare_candidates(state, _limit), do: Workflow.prepare_for_dispatch(state.workflow)
+
   defp do_dispatch_runnables(%__MODULE__{} = state, limit) do
-    {workflow, runnables} = Workflow.prepare_for_dispatch(state.workflow)
+    {workflow, runnables} = prepare_candidates(state, limit)
     state = %{state | workflow: workflow}
 
     # Build set of active runnable IDs and promise-covered node hashes

@@ -55,6 +55,63 @@ defmodule Runic.Runner.StepwiseTest do
     assert {:error, :not_runnable} = Runner.step(runner, :manual_steps)
   end
 
+  test "single preparation keeps checkpoint observations current", %{runner: runner} do
+    left = Runic.step(fn value -> value + 1 end, name: :left)
+    right = Runic.step(fn value -> value * 2 end, name: :right)
+    workflow = Runic.workflow(steps: [left, right])
+
+    {:ok, pid} =
+      Runner.start_workflow(runner, :single, workflow,
+        dispatch_mode: :manual,
+        prepare_one: true,
+        checkpoint_strategy: :manual
+      )
+
+    assert {:ok, id} = Runner.start_execution(runner, :single, 3)
+    assert :ok = Runner.step(runner, :single)
+    wait_until_quiet(pid)
+    assert :ok = Runner.checkpoint(runner, :single)
+
+    assert {:ok,
+            %{ready: [_], outcomes: [_], quiescent?: false, persistence: %{pending_events: 0}}} =
+             Runner.execution(runner, :single, id)
+
+    assert :ok = Runner.step(runner, :single)
+    wait_until_idle(pid)
+    assert :ok = Runner.checkpoint(runner, :single)
+
+    assert {:ok, %{ready: [], outcomes: [_, _], quiescent?: true}} =
+             Runner.execution(runner, :single, id)
+
+    assert {:ok, %{left: 4, right: 6}} =
+             Runner.get_results(runner, :single, components: [:left, :right])
+  end
+
+  test "manual runnable transforms can still choose among all candidates", %{runner: runner} do
+    owner = self()
+    left = Runic.step(fn value -> value + 1 end, name: :left)
+    right = Runic.step(fn value -> value * 2 end, name: :right)
+    workflow = Runic.workflow(steps: [left, right])
+
+    transform = fn units, _workflow ->
+      send(owner, {:choices, Enum.sort(Enum.map(units, & &1.node.name))})
+      Enum.filter(units, &(&1.node.name == :right))
+    end
+
+    {:ok, pid} =
+      Runner.start_workflow(runner, :transformed, workflow,
+        dispatch_mode: :manual,
+        prepare_one: true,
+        hooks: [transform_runnables: transform]
+      )
+
+    assert :ok = Runner.run(runner, :transformed, 3)
+    assert :ok = Runner.step(runner, :transformed)
+    wait_until_quiet(pid)
+    assert_received {:choices, [:left, :right]}
+    assert {:ok, %{right: 6}} = Runner.get_results(runner, :transformed, components: [:right])
+  end
+
   test "step rejects automatic dispatch and active work", %{runner: runner} do
     owner = self()
 
@@ -112,6 +169,7 @@ defmodule Runic.Runner.StepwiseTest do
     {:ok, pid} =
       Runner.start_workflow(runner, :batch_step, workflow,
         dispatch_mode: :manual,
+        prepare_one: true,
         scheduler: Runic.Runner.Scheduler.ChainBatching
       )
 
