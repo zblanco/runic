@@ -263,7 +263,7 @@ defmodule Runic.Workflow.Execution do
   end
 
   defp execution_id(workflow, nil) do
-    Identity.derive(:execution, [workflow.hash, workflow.name, Uniq.UUID.uuid4()])
+    Identity.derive(:execution, [workflow.hash, workflow.name, :crypto.strong_rand_bytes(16)])
   end
 
   defp execution_id(_workflow, other) do

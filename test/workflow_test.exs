@@ -28,6 +28,13 @@ defmodule WorkflowTest do
   alias Runic.Workflow.ReactionOccurred
   alias Runic.Workflow.HookEvent
 
+  test "workflow and rule constructors preserve explicit names and default to nil" do
+    assert Workflow.new().name == nil
+    assert Workflow.Rule.new().name == nil
+    assert Workflow.new(:orders).name == :orders
+    assert Workflow.Rule.new(name: "eligible").name == "eligible"
+  end
+
   defmodule TextProcessing do
     require Runic
 

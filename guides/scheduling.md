@@ -812,6 +812,11 @@ reused = Workflow.react_until_satisfied(stopped, :good)
 :ok = Runner.stop(ExampleRunner, :example)
 ```
 
+For wide workflows, pass `prepare_one: true` alongside `dispatch_mode: :manual`
+to prepare just one ready activation per `Runner.step/2`. The default scheduler
+can choose any ready activation. Automatic dispatch, custom schedulers, explicit
+`:runnable_order`, and `:transform_runnables` hooks still prepare all candidates.
+
 Outer executor loss does not prove that a node ran or failed. It does not invoke
 node retry/fallback or produce invented node lifecycle events. The Worker keeps
 the activation ready. Explicit continue or resume can repeat its external

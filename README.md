@@ -10,20 +10,17 @@ Runic Workflows are modeled as a decorated dataflow graph (a DAG - "directed acy
 
 ## Installation
 
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `runic` to your list of dependencies in `mix.exs`:
+Add [Runic](https://hex.pm/packages/runic) to your dependencies in `mix.exs`:
 
 ```elixir
 def deps do
   [
-    {:runic, "~> 0.1.0-alpha"}
+    {:runic, "~> 0.1.0-alpha.14"}
   ]
 end
 ```
 
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/runic>.
+Run `mix deps.get`, then see the [guides and API reference](https://hexdocs.pm/runic/).
 
 ## Concepts
 

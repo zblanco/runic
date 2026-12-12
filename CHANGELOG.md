@@ -5,42 +5,45 @@ Notable user-facing changes are recorded here, newest first. Entries follow
 alpha release; breaking changes and required upgrade steps are called out
 explicitly. A merge to `main` is not a published Hex release.
 
-## [Unreleased]
+## Unreleased
+
+## 0.1.0-alpha.14 (planned)
+
+### Added
+
+- Manual Workers can opt into `prepare_one: true` to prepare one ready
+  activation per step when using the default scheduler without explicit
+  ordering or runnable transforms. Selection order is unspecified.
 
 ### Changed
 
-- Check for overlapping target paths by sorting assignments for each input
-  port and comparing adjacent paths.
-- Manual Workers can opt into `prepare_one: true` to prepare a single ready
-  activation per step with the default scheduler and unspecified order.
-- Reduce repeated work in joined chains and wide workflows. A Fact's
-  causal depth is read from its production edge. A Join in a workflow without a
-  Call skips the Call-ancestor walk. An execution scope remembers the lineage
-  it has resolved. A Join reads its earlier arrivals only when it can complete.
-  Connecting a Call draws a `:call_site` edge; a snapshot saved before this
-  edge gains it on decode. A raw legacy workflow without the index marker
-  still checks Call ancestry. Limited dispatch visits one side of the
-  activation index, starting at its first entry. `Runic.Workflow.Execution` has a private `lineage`
-  field. Completed observations release the lineage cache. A Worker and
-  `Workflow.execute/3` collect outcomes in constant time per insertion and
-  publish them in acceptance order. Joins cache their parent count and
-  still accept older snapshots. For an implicit edge weight or an
-  accumulator's initial state, follow the fact's own ancestry.
-- **Breaking:** generated workflow identities now use versioned,
-  domain-separated SHA-256 `%Runic.Identity{}` values instead of integer
-  `phash2` hashes. This affects component, connection, workflow artifact, Fact,
-  activation, and attempt identifiers. See [#18](https://github.com/zblanco/runic/pull/18).
-- Facts distinguish payload digests, causal content digests, and occurrence
-  IDs. Equal payloads at different fan-out indexes remain separate occurrences.
-  `Fact.hash` mirrors the typed occurrence ID; explicit legacy integer and
-  binary hashes remain a compatibility input, not an automatic history migration.
-- Identity documents use Runic's canonical encoding. Unsupported structs and
-  process-local values raise `Runic.Identity.CanonicalError`; applications must
-  supply portable data or an explicit `Runic.Identity.Projectable` implementation.
-- Workflow artifact hashes incorporate registered semantic component
-  projections, including Step/Condition contracts. Rebuild preserves recorded
-  authored closures. Runtime context is excluded from artifact identity.
-- Cytoscape exports full tagged identity strings in its JSON `hash` fields.
+- Runic now uses OTP's `:crypto` directly for execution ID generation and
+  no longer depends on `:uniq`. Execution IDs remain typed Runic identities.
+- Reduce repeated graph traversal and allocation in long chains, wide
+  workflows, and Joins. Older snapshots gain the Call index on decode.
+- Check for overlapping target paths by sorting assignments per input port
+  and comparing adjacent paths.
+
+### Fixed
+
+- `Runic.rule` captures pinned variables in `condition:` functions even
+  without meta expressions. The bindings survive workflow log replay.
+- Restoring closures that read map fields such as `state.steps` no longer
+  emits a deprecation warning. Closure hashes are unchanged.
+- Preserve causal depth for implicit edge weights and initial accumulator
+  state when reading Fact ancestry.
+
+## 0.1.0-alpha.13 - 2026-10-27
+
+### Added
+
+- Store adapters can implement `for_workflow/2` to derive workflow-specific
+  state for execution and recovery. Existing adapters keep shared state.
+
+## 0.1.0-alpha.12 - 2026-10-15
+
+### Changed
+
 - **Event-log compatibility:** older Runic readers cannot replay
   `ActivationSuppressed` or `ExecutionUncertain` events. Upgrade readers before
   writing logs that contain these events. Historical logs without suppression
@@ -48,6 +51,8 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ### Added
 
+- `Runic.batch/2` supports batch execution. Execution observations expose
+  outcomes and progress for individual runs.
 - JoinCompleted records exact selected contribution hashes, defaulting to unknown
   for old records. Result production metadata preserves this provenance through
   full/ref replay and snapshots. No historical parent superset is fabricated.
@@ -57,15 +62,6 @@ explicitly. A merge to `main` is not a published Hex release.
 - Completed Call result acceptance checks transient preparation data before
   owner completion events or hooks. Invalid data records a failed activation
   while the Worker remains alive.
-
-- `Runic.Identity` digest, derivation, verification, and textual representation
-  APIs, plus the `Runic.Identity.Projectable` protocol for explicit projections.
-- Explicit Fact occurrence IDs through `Fact.new(id: identity, value: value)`;
-  conflicting `id`/`hash` inputs and invalid typed occurrence IDs are rejected.
-- Separate Runnable activation and attempt identities, carried through lifecycle events.
-- Payload digest verification during FactRef hydration and optional
-  `save_payload/3` / `load_payload/2` Store callbacks implemented by ETS and Mnesia.
-- Canonical byte vectors and a reproducible identity benchmark in `.docs`.
 - `ActivationSuppressed` events record pending downstream edges changed to
   `:upstream_failed`, so full and lean replay preserve those changes.
 
@@ -85,6 +81,50 @@ explicitly. A merge to `main` is not a published Hex release.
 - Whole-component Call wiring uses the public producer. Old logs that recorded
   dead source Workflow edges without an output producer need an authored
   definition update; no omitted producer is inferred during replay.
+- Failed and skipped activations preserve unrelated ready work in the two-input
+  case. Suppression supports `FactRef` recovery and treats handoff ancestry that
+  leaves the receiving graph as a local root boundary.
+  See [#42](https://github.com/zblanco/runic/pull/42).
+
+## 0.1.0-alpha.11 - 2026-09-17
+
+### Changed
+
+- Reduce dispatch context allocation, support bounded activation preparation,
+  and use Multigraph `0.16.1-mg.5` for partition-local graph operations.
+
+## 0.1.0-alpha.10 - 2026-09-04
+
+### Changed
+
+- **Breaking:** generated workflow identities now use versioned,
+  domain-separated SHA-256 `%Runic.Identity{}` values instead of integer
+  `phash2` hashes. This affects component, connection, workflow artifact, Fact,
+  activation, and attempt identifiers. See [#18](https://github.com/zblanco/runic/pull/18).
+- Facts distinguish payload digests, causal content digests, and occurrence
+  IDs. Equal payloads at different fan-out indexes remain separate occurrences.
+  `Fact.hash` mirrors the typed occurrence ID; explicit legacy integer and
+  binary hashes remain a compatibility input, not an automatic history migration.
+- Identity documents use Runic's canonical encoding. Unsupported structs and
+  process-local values raise `Runic.Identity.CanonicalError`; applications must
+  supply portable data or an explicit `Runic.Identity.Projectable` implementation.
+- Workflow artifact hashes incorporate registered semantic component
+  projections, including Step/Condition contracts. Rebuild preserves recorded
+  authored closures. Runtime context is excluded from artifact identity.
+- Cytoscape exports full tagged identity strings in its JSON `hash` fields.
+
+### Added
+
+- `Runic.Identity` digest, derivation, verification, and textual representation
+  APIs, plus the `Runic.Identity.Projectable` protocol for explicit projections.
+- Explicit Fact occurrence IDs through `Fact.new(id: identity, value: value)`;
+  conflicting `id`/`hash` inputs and invalid typed occurrence IDs are rejected.
+- Separate Runnable activation and attempt identities, carried through lifecycle events.
+- Payload digest verification during FactRef hydration and optional
+  `save_payload/3` / `load_payload/2` Store callbacks implemented by ETS and Mnesia.
+- Canonical byte vectors and a reproducible identity benchmark in `.docs`.
+
+### Fixed
 
 - Distinct Facts no longer silently alias due to the reported 32-bit hash
   collision, through either `Step.new` or `Runic.step` construction.
@@ -94,32 +134,15 @@ explicitly. A merge to `main` is not a published Hex release.
   bindings cannot alias literal MFA tuple data.
 - Binding-dependent Step, Condition, Reduce, and Accumulator macros use the
   same portable binding projection, including pinned external function captures.
-- Failed and skipped activations preserve unrelated ready work in the two-input
-  case. Suppression supports `FactRef` recovery and treats handoff ancestry that
-  leaves the receiving graph as a local root boundary.
-  See [#42](https://github.com/zblanco/runic/pull/42).
 
 ### Upgrading from `0.1.0-alpha.8` or `0.1.0-alpha.9`
 
-The identity change is currently on GitHub `main`. The application version
-still reports `0.1.0-alpha.9`, so version strings alone cannot distinguish the
-published Hex release from this code. Record the Git revision and identity
-scheme in deployment and compiled-artifact provenance until a new release is
-published.
+The identity change shipped in `0.1.0-alpha.10`. For earlier Git checkouts
+that reported `0.1.0-alpha.9`, check the Git revision and identity scheme
+before reusing stored data.
 
-1. Update the dependency in the application that declares Runic. If another
-   dependency also brings in Runic, retain an explicit override:
-
-   ```elixir
-   {:runic, github: "zblanco/runic", branch: "main", override: true}
-   ```
-
-   Run `mix deps.update runic` and commit `mix.lock` to pin the resolved Git
-   revision. Review the lockfile for incidental transitive updates. To preserve
-   all other locked versions, use `mix deps.unlock runic` followed by
-   `mix deps.get` instead. For local testing,
-   `{:runic, path: "../runic", override: true}` is
-   also supported; resolve the path relative to the declaring Mix project.
+1. Update the Runic requirement in the consuming application's `mix.exs`.
+   Run `mix deps.update runic`, review transitive changes, and commit `mix.lock`.
 
 2. Audit integer-only hash guards, parsing, database columns, and UI identifiers.
    Use typed identities for internal maps and graph lookup. At JSON or other
@@ -174,5 +197,3 @@ published.
    This defines identity, not serialization or reconstruction. Nested structs
    need their own projections. Do not add an unrestricted `Any` fallback or
    drop meaningful fields merely to make hashing succeed.
-
-[Unreleased]: https://github.com/zblanco/runic/compare/f230c955e241f0e68627efcc7cd2ebbf78a7e4e1...main

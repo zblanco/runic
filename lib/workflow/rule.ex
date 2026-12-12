@@ -33,9 +33,7 @@ defmodule Runic.Workflow.Rule do
         }
 
   def new(opts \\ []) do
-    __MODULE__
-    |> struct!(opts)
-    |> Map.put_new(:name, Uniq.UUID.uuid4())
+    struct!(__MODULE__, opts)
   end
 
   @spec check(Runic.Workflow.Rule.t(), any) :: boolean

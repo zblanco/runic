@@ -345,7 +345,6 @@ defmodule Runic.Workflow do
   def new(params) when is_list(params) or is_map(params) do
     struct!(__MODULE__, params)
     |> Map.put(:graph, new_graph())
-    |> Map.put_new(:name, Uniq.UUID.uuid4())
     |> Map.put(:components, %{})
     |> Map.put(:before_hooks, %{})
     |> Map.put(:after_hooks, %{})

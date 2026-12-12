@@ -2,7 +2,7 @@ defmodule Runic.MixProject do
   use Mix.Project
 
   @repo_url "https://github.com/zblanco/runic"
-  @version "0.1.0-alpha.13"
+  @version "0.1.0-alpha.14"
 
   def project do
     [
@@ -150,14 +150,13 @@ defmodule Runic.MixProject do
   # Run "mix help compile.app" to learn about applications.
   def application do
     [
-      extra_applications: [:logger, :mnesia]
+      extra_applications: [:logger, :mnesia, :crypto]
     ]
   end
 
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:uniq, "~> 0.6.1"},
       {:telemetry, "~> 1.0"},
       {:multigraph, "~> 0.16.1-mg.5"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false, warn_if_outdated: true},

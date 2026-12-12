@@ -220,6 +220,16 @@ defmodule Runic.Workflow.ExecutionObservationTest do
     refute workflow.emit_events
   end
 
+  test "independent executions of the same workflow and input get distinct typed IDs" do
+    workflow = Workflow.new(:orders)
+    {first, _} = Execution.start(workflow, :same)
+    {second, _} = Execution.start(workflow, :same)
+
+    assert %Runic.Identity{domain: :execution} = first.id
+    assert %Runic.Identity{domain: :execution} = second.id
+    refute first.id == second.id
+  end
+
   test "equal repeated inputs have distinct occurrence and outcome identities" do
     workflow = Runic.workflow(steps: [Runic.step(& &1, name: :echo)])
     {workflow, first} = Workflow.execute(workflow, :same)
