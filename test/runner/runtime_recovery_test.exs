@@ -15,6 +15,29 @@ defmodule Runic.Runner.RuntimeRecoveryTest do
       %{runner: runner}
     end
 
+    test "sharing runs only in the resumed Worker and must preserve the workflow", %{
+      runner: runner
+    } do
+      caller = self()
+
+      share = fn g ->
+        send(caller, {:sharing, self()})
+        g
+      end
+
+      workflow = Runic.workflow(steps: [Runic.step(fn x -> x end, name: :identity)])
+      assert {:ok, _} = Runner.start_workflow(runner, :share, workflow, share_on_resume: share)
+      refute_received {:sharing, _}
+      :ok = Runner.stop(runner, :share)
+
+      assert {:error, _} =
+               Runner.resume(runner, :share, share_on_resume: fn g -> %{g | name: "changed"} end)
+
+      assert Runner.lookup(runner, :share) == nil
+      assert {:ok, pid} = Runner.resume(runner, :share, share_on_resume: share)
+      assert_received {:sharing, ^pid}
+    end
+
     test "applies run context before pending work is recovered", %{runner: runner} do
       first = Runic.step(fn value -> value end, name: :first)
       second = Runic.step(fn value -> value + context(:offset) end, name: :second)
@@ -82,6 +105,57 @@ defmodule Runic.Runner.RuntimeRecoveryTest do
 
       assert {:ok, restored} = Runner.decode_snapshot(snapshot)
       assert restored.run_context == %{}
+    end
+  end
+
+  describe "snapshots with references and no tail" do
+    setup do
+      runner = unique_runner(:snapshot_refs)
+      start_supervised!({Runner, name: runner, store: Runic.TestSupport.SnapshotTailStore})
+      {mod, state} = Runner.get_store(runner)
+      graph = Runic.workflow(steps: [Runic.step(fn n -> n + 1 end, name: :inc)])
+      completed = Workflow.react_until_satisfied(graph, 5)
+      [fact] = Workflow.productions(completed, :inc)
+      snapshot = Workflow.Rehydration.dehydrate(completed, [fact.hash])
+
+      {:ok, cursor} =
+        mod.append(
+          :refs,
+          Workflow.build_log(graph) ++ Enum.reverse(completed.uncommitted_events),
+          state
+        )
+
+      :ok = mod.save_snapshot(:refs, cursor, Runner.encode_snapshot(snapshot), state)
+      %{runner: runner, store: {mod, state}, fact: fact}
+    end
+
+    test "full resume resolves the snapshot when no event requests hydration", %{
+      runner: runner,
+      store: {mod, state},
+      fact: fact
+    } do
+      :ok = mod.save_fact(fact.hash, fact.value, state)
+      assert {:ok, _} = Runner.resume(runner, :refs)
+      assert {:ok, [6]} = Runner.get_results(runner, :refs)
+    end
+
+    test "full resume rejects missing and corrupt bodies without starting a Worker", %{
+      runner: runner,
+      store: {mod, state},
+      fact: fact
+    } do
+      assert {:error, :unresolved_fact} = Runner.resume(runner, :refs)
+      refute Runner.lookup(runner, :refs)
+      :ok = mod.save_fact(fact.hash, :corrupt, state)
+      assert {:error, :unresolved_fact} = Runner.resume(runner, :refs)
+      refute Runner.lookup(runner, :refs)
+    end
+
+    test "lazy resume preserves cold references", %{runner: runner, fact: fact} do
+      assert {:ok, _} = Runner.resume(runner, :refs, rehydration: :lazy)
+
+      assert {:ok, %Workflow.FactRef{}} =
+               Runner.project(runner, :refs, & &1.graph.vertices[fact.hash])
     end
   end
 

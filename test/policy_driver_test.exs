@@ -214,19 +214,16 @@ defmodule Runic.Workflow.PolicyDriverTest do
         count = :counters.get(counter, 1)
         :counters.add(counter, 1, 1)
 
-        if count == 0 do
-          Process.sleep(50)
-          {:ok, :slow}
-        else
-          {:ok, :fast}
-        end
+        # A busy scheduler must not let the first attempt finish or impose
+        # a ten millisecond scheduling race on the successful retry.
+        if count == 0, do: Process.sleep(:infinity), else: {:ok, :fast}
       end
 
       runnable = make_runnable(work)
-      policy = SchedulerPolicy.new(timeout_ms: 10, max_retries: 2, backoff: :none)
+      policy = SchedulerPolicy.new(timeout_ms: 250, max_retries: 1, backoff: :none)
       result = PolicyDriver.execute(runnable, policy)
 
-      assert result.status == :completed
+      assert {:completed, 2} = {result.status, :counters.get(counter, 1)}, inspect(result.error)
     end
 
     test "completed runnable passes through without retry" do
