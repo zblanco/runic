@@ -814,8 +814,23 @@ reused = Workflow.react_until_satisfied(stopped, :good)
 
 For wide workflows, pass `prepare_one: true` alongside `dispatch_mode: :manual`
 to prepare just one ready activation per `Runner.step/2`. The default scheduler
-can choose any ready activation. Automatic dispatch, custom schedulers, explicit
-`:runnable_order`, and `:transform_runnables` hooks still prepare all candidates.
+can choose any ready activation.
+
+For an automatic Worker with many independent ready tasks, try
+`prepare_slots: true` with a finite `max_concurrency`. The default scheduler
+prepares just enough ready activations to refill its available slots, skipping
+in-flight node and input pairs. A Join task records the arrival. The coordinator
+checks the current graph for completion, without copying the earlier arrivals
+into each task. The original full-frontier behavior remains the default.
+
+Both options require unspecified ordering. Explicit `:runnable_order`,
+`:transform_runnables` hooks and grouping schedulers retain all candidates.
+The options limit preparation only. FanOut still emits items, the workflow
+retains facts and the Worker buffers events until persistence. A custom
+scheduler can use `Workflow.activation_descriptors/1` and
+`Workflow.prepare_for_dispatch/2` for its own selection. Its prefix limit
+includes skip and defer transitions, so check for remaining work even if no
+runnable was returned. Reapply Worker options on resume.
 
 Outer executor loss does not prove that a node ran or failed. It does not invoke
 node retry/fallback or produce invented node lifecycle events. The Worker keeps

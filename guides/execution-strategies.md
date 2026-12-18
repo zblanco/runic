@@ -89,14 +89,22 @@ Demand-driven dispatch using a GenStage Producer + Consumer pool. Consumers pull
 # Requires {:gen_stage, "~> 1.2"} in your deps
 Runic.Runner.start_workflow(runner, :my_workflow, workflow,
   executor: Runic.Runner.Executor.GenStage,
+  max_concurrency: 4,
+  prepare_slots: true,
   executor_opts: [
-    max_demand: 8,     # concurrent consumers (default: System.schedulers_online())
-    buffer_size: 1000  # producer buffer size (default: :infinity)
+    max_demand: 2,     # consumers per Worker
+    buffer_size: 4     # GenStage event buffer
   ]
 )
 ```
 
-**Use when:** Sustained high-throughput workloads where you need to prevent the system from being overwhelmed. The Producer buffers work when all consumers are busy — dispatches don't pile up unbounded.
+Use this executor when you want reusable consumers per Worker. In the example
+two consumers run work and the Worker tracks at most four outstanding units.
+The Producer also has a pending queue and mailbox outside GenStage's event
+buffer. Direct dispatch bypasses the Worker limit. Bound calls at the source.
+To cap workflows across tenants, admit work before `start_workflow/4` and
+hold the place through cleanup. A parallel Promise can start several tasks
+under one handle.
 
 **Trade-off:** More infrastructure than Task executor. Work items execute inside long-lived consumer processes rather than ephemeral tasks. Individual work item failures are caught via `try/catch` inside the consumer (the consumer doesn't crash), so failure behavior is slightly different from Task's crash-based isolation.
 
@@ -322,7 +330,7 @@ Runic.Runner.start_workflow(runner, :id, workflow,
   scheduler_opts: [min_batch_size: 8, flow_stages: 16]
 )
 
-# Maximum throughput with back-pressure
+# Per-Worker consumer pool with a batching scheduler
 Runic.Runner.start_workflow(runner, :id, workflow,
   executor: Runic.Runner.Executor.GenStage,
   executor_opts: [max_demand: 16],
