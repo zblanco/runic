@@ -55,6 +55,28 @@ The log contains two kinds of events:
 
 Together these are sufficient to reconstruct both the workflow's structure and its execution state.
 
+For a single-step `Runic.map` or a `Runic.reduce`, preserve the optional
+`ComponentAdded.node_ids` when encoding build events. Runtime events reference
+the internal fan-out, mapper and fan-in by their original IDs. Evaluating a
+captured closure can otherwise produce different IDs on replay, hiding a
+completed reduction. Older definitions still load. If the original IDs were
+never saved, rebuilding the definition alone cannot reliably repair a
+mismatched execution history.
+
+For flat maps consisting of a list of steps, or a pair of step lists with
+a join, the map closure is the build record. The ordered branch definition
+and each step's position determine its internal producer ID. A join matches
+each result to the emitted input occurrence that both branches consumed.
+Equal input values at separate positions can each contribute a result.
+A step connected to a reduce receives the completed reduction, and a cut
+after fan-in retains the downstream activation on replay.
+
+This changes producer IDs and generated names for newly compiled flat maps.
+Use fresh histories for changed definitions. Previously saved private
+pipeline fragments and old histories lacking downstream activation events
+have no automatic migration. Nested graphs and arbitrary components inside
+maps need their own replay tests.
+
 ### Runnable Lifecycle Events
 
 When scheduler policies are used with `execution_mode: :durable`, three additional event types are captured:
@@ -418,10 +440,10 @@ end
 # status: :saved | :pending | {:error, {:persistence_failed, reason}}
 ```
 
-The cursor is the latest append acknowledged by this Worker, starting at zero
-before any append acknowledgement, including after resume. Legacy snapshot Stores
-do not supply a cursor; `pending_events` counts event-stream buffers, not snapshot
-size. `:saved` refers to the current persisted workflow state; an active task may
+Receipt-capable Stores restore the cursor at resume. Otherwise the Worker
+starts at zero until its first append acknowledgement. Legacy snapshot Stores
+do not supply a cursor. `pending_events` counts buffered stream events.
+`:saved` refers to the current persisted workflow state. An active task may
 still produce further results. ETS acknowledgement survives Worker restarts, but
 does not provide durability across VM restarts.
 
@@ -569,8 +591,10 @@ confirm remote resource release.
 See [`examples/owned_execution.exs`](../examples/owned_execution.exs) for a small
 consumer example that uses only Runic. Run it with `mix run examples/owned_execution.exs`.
 
-**Retry and memory ownership:** Each scheduled or explicit checkpoint and final
-save makes one attempt; there is no background retry loop or built-in backoff.
+**Retry and memory ownership**
+
+Each scheduled or explicit checkpoint and final save makes one attempt per batch.
+There is no background retry loop or built-in backoff.
 Later cycle checkpoints can retry retained data according to the chosen strategy.
 After a workflow becomes idle, retry is caller-driven. Dispatch continues after
 failed automatic saves, so buffers can grow during an outage. Applications must
@@ -584,7 +608,99 @@ adapter deduplication or an explicitly documented limitation; resending alone
 does not guarantee exactly-once persistence or external effects. Fact and payload
 writes must tolerate retries with the same key/value. Unreferenced values from
 partially successful multi-callback saves are an adapter retention concern.
-Existing event formats and optional Store capabilities are unchanged.
+Existing event formats remain unchanged.
+
+### Grouped immutable fact writes
+
+A Store can add `save_facts(pairs, state)` alongside `save_fact/3`.
+The Worker streams produced facts in event order through
+`Runic.Runner.Store.FactBatch.stream/1`. Each group contains at most 64
+pairs and 256 KiB summed over their external term sizes. A larger individual
+pair travels alone. The stream can look ahead one pair. The original pending
+events remain available for retry, so this limit applies to a callback,
+not the size of a workflow.
+
+Use `FactBatch.validate/1` before writing. It returns a map of unique IDs
+or rejects conflicting duplicates and malformed or oversized groups. Also
+check the stored values under writer serialization. An equal value is a
+successful retry. A different value at the same ID must fail. Acknowledge
+only when every pair is durable under the configured policy.
+
+After all groups succeed the Worker saves any separate payloads and appends
+the referencing events. A failed write stops that flush. Earlier groups can
+remain unreferenced and a retry may submit every group again. Stores without
+this callback retain per-event writes. See the
+[retry model](../verification/FactBatch.lean).
+
+### Combined publication
+
+Set `atomic_facts: true` on start and resume to try the optional Store
+callback `append_with_facts(id, full_events, intent, state)`. It accepts the
+original chronological events. The adapter can use `FactBatch.extract/1`
+to gather at most 64 occurrences totaling at most 256 KiB in pair sizes.
+The helper returns stripped events and unique values, rejects conflicting
+duplicates or returns `:separate` if no values qualify or the batch is too
+large. Only return `:separate` **before** any writes. In that case the Worker
+uses the existing bounded path. A Store with separate payload writes always
+uses that path. This option does not require every checkpoint to be atomic.
+
+For a combined append, check occurrence values and the receipt under a
+single writer, then publish values, events, head and receipt together.
+Preserve the digest of the ordinary stripped append. An identical retry
+through either path returns the same cursor. Errors retain the full pending
+batch and frozen intent for a later retry. Existing defaults are unchanged.
+
+### Operation receipts and snapshot publication
+
+Event Stores can implement `position/2` and `append_once/4` together. The Worker uses these callbacks for build and event persistence. An acknowledgement lost after commit leaves a frozen prefix and its operation ID in the live Worker. A later checkpoint retries this prefix first, then uses another ID and the acknowledged cursor for any later events. One checkpoint can therefore issue two appends. The Worker keeps the full event values until acknowledgement.
+
+The Worker collects pending events newest first so a completion copies only
+the new list cells. It restores chronological order for Store calls and
+configured hooks. Per-task hooks can still spend time proportional to the
+pending event count on each invocation. Use `Runner.persistence_status/2`
+for counts. The raw Worker state has changed order. Drain and checkpoint
+old Workers before replacing live code with this version, then resume from
+the Store. The persisted format is unchanged. See the
+[event order model](../verification/EventBuffer.lean).
+
+A direct caller can preserve the same intent across process boundaries. For example, given a Store module and its initialized state:
+
+```elixir
+{:ok, position} = store.position(workflow_id, state)
+intent = Runic.Runner.Store.Append.new(position, operation_id)
+# Retain the original intent and events before making the call.
+store.append_once(workflow_id, events, intent, state)
+```
+
+A matching retry returns the original cursor even after subsequent appends. A different intent under the same operation ID fails. An old generation fails after deletion. Reusing a payload under a new ID at the current position is valid. The Store must commit the head, events and receipt atomically. A fresh start refuses a nonempty stream. Use `resume/3` to continue it. After Worker death, recover committed history before dispatching more work. The Worker does not durably record unsent intents or deduplicate external commands, model calls or tool effects.
+
+For adapters also implementing cursor reads, snapshot save/load and guarded `publish_snapshot/4`, pass `snapshot_strategy: {:after_events, 500}` on both start and resume. The threshold counts acknowledged non-build events during this Worker lifetime. The default is `:never`. Once the pending buffer is clear, the Worker publishes a tagged snapshot at the acknowledged position. The adapter rejects a stale generation or cursor. A returned snapshot error leaves the event commit valid. History remains available for replay. Supply runtime-only context again when resuming.
+
+When a caller needs a small observation, `Runic.Runner.project/3` executes a short trusted function inside the Worker. Return a scalar or a small projection to avoid copying the graph. This runs on the dispatch path. Keep I/O and expensive computation outside the callback.
+
+For observations tied to a durable position, use `Runic.Runner.project_saved/3` or pass a timeout to `project_saved/4`. The same idle and persistence checks used by the outbox run before the trusted function. On success the result is `{:ok, %{generation: generation, cursor: cursor}, projection}`. The position can change after the call. Supply it as a precondition to conditional writes. A projection does not acquire a lease or checkpoint pending work. This requires a receipt-capable Store and automatic dispatch.
+
+### External commands across Worker death
+
+Use `Runic.Runner.Command` when a retried step must distinguish an unstarted request, an action with an unknown outcome and a completed result. Provide a dedicated receipt-capable Store initialized against its own database, starting at generation and cursor zero. Persist or derive the command key before admission. A deterministic tuple encoding preserves boundaries between caller-supplied fields.
+
+```elixir
+alias Runic.Runner.Command
+
+{:ok, state} = store.init_store(database: MyApp.CommandDB)
+journal = {store, state}
+key = :erlang.term_to_binary({tenant, workflow_id, generation, activation_id, tool_call_id}, [:deterministic])
+
+with :ok <- Command.admit(journal, key, request) do
+  Command.execute(journal, key, fn stored_request, attempt ->
+    MyApp.Tools.invoke(stored_request, idempotency_key: Base.url_encode64(attempt))
+  end)
+end
+```
+
+A successful admission commits the request. One contender may dispatch after its pending record commits. A repeated execution returns the stored result or reports an outstanding attempt. If a concurrent append loses the race, read `Command.status/2` to reconcile. A callback returning `{:error, reason}` leaves the attempt pending. Encode definitive terminal failures as `{:ok, value}` with a suitable domain value. Keep secrets outside persisted requests and use references for large artifacts.
+
+After a timeout or process death read the durable status. For `{:ok, {:pending, attempt}}`, consult an independent provider receipt or operator evidence before using `Command.resolve(journal, key, attempt, verified_result)`. A crash after claiming and before sending is ambiguous too. This deliberately sacrifices progress when evidence is missing. Never infer that a missing reply means the effect did not run. Do not reuse keys, delete command history while delivery is possible, or rely on this API to discover pending work. This contract governs an individual action. A workflow checkpoint, command and remote effect are separate transactions.
 
 ### Crash Recovery with `resume/3`
 
@@ -599,13 +715,15 @@ When a Worker crashes (or the VM restarts), the Runner can resume from persisted
 # If the workflow had durable-mode policies, pending_runnables are re-dispatched automatically
 ```
 
-Under the hood, `resume/3`:
+Full resume resolves fact references from both the decoded snapshot and its tail, including an empty tail. A missing or invalid required value returns `{:error, :unresolved_fact}` before Worker startup. Retain every referenced payload for the lifetime of the snapshot and its replay history. A snapshot containing references requires a compatible fact Store even when the cursor is already at the head.
 
-1. Calls `Store.load/2` to retrieve the persisted event log
-2. Calls `Workflow.from_log/1` to rebuild the workflow graph and state
-3. Starts a new Worker with the restored workflow
-4. The Worker calls `Workflow.pending_runnables/1` to find in-flight work
-5. Re-plans and re-dispatches any pending runnables
+`Runic.Workflow.FactResolver.resolve_all(workflow, store)` is the full recovery path. It accepts the scoped Store tuple and returns `{:ok, hydrated}` or `{:error, :unresolved_fact}`. It visits the original graph with an iterator and loads each referenced occurrence separately. Callers remain responsible for selecting a consistent snapshot, tail and generation. For a subset, use `Rehydration.resolve_hot/3` or resolve individual references on demand.
+
+A single full traversal remembers up to 256 verified facts already in its output graph. Two occurrences can share a verified payload only if their complete typed payload identities and loaded values match exactly. Eligible values are atoms, integers, binaries, nonzero floats and lists or plain maps recursively containing only eligible keys and values. Custom projections, tuples and floating-point zeros take the original verification path. Distinct occurrences always retain their own IDs, ancestry, content digests and metadata. Each call starts empty. This optimization changes neither fact retention requirements nor lazy or hybrid recovery.
+
+Consider `share_vertex_ids: true` on resume for large workflows. It rebuilds adjacency and edge indexes inside the resumed Worker to reuse equivalent vertex ID terms after a process copy. This costs one extra traversal and temporary allocations. It leaves payloads and historical facts intact. The option defaults to false.
+
+For streaming Stores the Runner loads a compatible tagged snapshot and reads its exclusive tail when supported. Otherwise it replays the event stream. A missing stream can fall back to the legacy saved log. Receipt-capable Stores report the position before replay and again when starting the Worker. A changed position rejects the resume. A successful resume restores the acknowledged cursor and generation. Pending work then follows the selected dispatch mode.
 
 This is why `execution_mode: :durable` matters: without it, the lifecycle events that track dispatched-vs-completed work aren't captured, and in-flight recovery isn't possible.
 
@@ -851,3 +969,52 @@ This guide covered the full spectrum of durable execution in Runic. For referenc
 - `Runic.Runner` — the supervised execution infrastructure
 - `Runic.Runner.Store` — the persistence behaviour and built-in adapters
 - `Runic.Runner.Telemetry` — telemetry event catalog
+
+### Connecting external actions to durable workflow state
+
+Use `Runic.Runner.Outbox` for workflows that emit immutable requests and keep
+them pending until they consume a result. A saved workflow is the source of
+pending work. No cross-database transaction is needed to discover an action
+after a Worker dies between the workflow save and journal admission.
+
+```elixir
+alias Runic.Runner.{Command, Outbox}
+
+opts = [
+  scope: workspace_id,
+  project: &MyWorkflow.pending_pairs/1,
+  dispatch: &MyTool.invoke/2,
+  ack: fn results -> {:external_results, results} end
+]
+
+# Run this from an authorized process outside the Worker.
+Outbox.drain(runner, workflow_id, journal, opts)
+```
+
+The pure projection returns an ordered list of unique `{binary_id, request}`
+pairs. Run it against the complete durable workflow state. Keep IDs stable
+and unique across all turns in the same generation. The command key includes
+scope, workflow ID, generation and effect ID. The dispatcher receives the
+stored request and a fresh attempt token, and uses the Command return contract.
+The acknowledgement builder consumes ordered `{id, terminal_result}` pairs.
+The workflow must deterministically record the results and remove only the
+corresponding pending entries. Keep the same projection for the final check.
+Successful drain returns delivery maps with `id`, `key`, `request` and `result`.
+
+A drain reads an idle, saved automatic Worker on a receipt-capable Store.
+The same Worker admits the acknowledgement only at the original generation
+and cursor. Success requires a saved higher cursor with the IDs absent.
+Concurrent input may cause a busy or changed-head error. A partial batch
+can leave earlier commands complete. Retry the entire drain on the recovered
+workflow. Completed actions return their receipts. A failed workflow save
+requires checkpoint retry or recovery before another drain.
+
+Use `Outbox.pending(runner, workflow_id, opts)` to discover keys on a known
+workflow. For a pending command inspect `Command.status(journal, key)` and
+settle only with verified evidence and the original token. A caller timeout
+does not cancel a Worker call or a provider request. Suppress competing
+dispatch paths. Keep one owner per workflow, serialize deletion against
+draining and retain the separate journal through the redelivery window.
+The application owns the workflow inventory, recovery scheduling, tenant
+authorization and reconciliation. These primitives do not fence a remote
+provider against stale owners or impose a timeout on the dispatcher.

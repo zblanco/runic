@@ -86,6 +86,9 @@ defmodule Runic.Runner.Store do
     workflow from the shared Runner Store state.
   - **Fact storage** (`save_fact/3`, `load_fact/2`): Content-addressed fact
     value storage for hybrid rehydration without loading all values into memory.
+  - **Grouped fact writes** (`save_facts/2`): Optional bounded, retryable groups
+    for stores with `save_fact/3`. The Worker saves all fact groups before
+    payloads and retains the original event values until append succeeds.
   - **Payload storage** (`save_payload/3`, `load_payload/2`): Immutable encoded
     payload bytes keyed by a `:payload` `Runic.Identity`.
   """
@@ -109,6 +112,31 @@ defmodule Runic.Runner.Store do
   # Workflow-scoped callback state (optional)
   @callback for_workflow(workflow_id(), state()) :: state()
 
+  @doc """
+  Read the generation and cursor together. Implement with append_once/4.
+  Advance the generation on deletion, even when recreating the same workflow ID.
+  """
+  @callback position(workflow_id(), state()) ::
+              {:ok, Runic.Runner.Store.Append.position()} | {:error, term()}
+
+  @doc """
+  Atomically commit an ordered nonempty batch, head and durable receipt.
+  A matching retry returns the original cursor. Reject operation ID reuse
+  with different intent. Report an ambiguous acknowledgement as
+  `{:error, :outcome_unknown}`. Worker retries reuse the original prefix.
+  """
+  @callback append_once(workflow_id(), [event()], Runic.Runner.Store.Append.t(), state()) ::
+              {:ok, cursor()} | {:error, term()}
+
+  @doc """
+  Optional combined publication for receipt stores. Receives the full ordered
+  batch. Commit immutable values and the same stripped events, cursor and
+  receipt as append_once/4 in one transaction. Return :separate only before
+  any write to request the ordinary bounded fact path. Never fall back on error.
+  """
+  @callback append_with_facts(workflow_id(), [event()], Runic.Runner.Store.Append.t(), state()) ::
+              {:ok, cursor()} | {:error, term()} | :separate
+
   # Stream semantics (optional — event-sourced)
   @callback append(workflow_id(), events :: [event()], state()) ::
               {:ok, cursor()} | {:error, term()}
@@ -126,6 +154,14 @@ defmodule Runic.Runner.Store do
   # Fact-level storage (optional — hybrid rehydration)
   @callback save_fact(fact_hash :: term(), value :: term(), state()) ::
               :ok | {:error, term()}
+  @doc """
+  Optional bounded immutable writes for stores implementing save_fact/3.
+  Accept groups from FactBatch.stream/1. Identical retries succeed, conflicting
+  values fail. Success must cover every value before any event can reference
+  it. The Worker may retry the entire batch after an ambiguous failure.
+  """
+  @callback save_facts([{term(), term()}], state()) :: :ok | {:error, term()}
+
   @callback load_fact(fact_hash :: term(), state()) ::
               {:ok, term()} | {:error, :not_found | term()}
 
@@ -140,14 +176,28 @@ defmodule Runic.Runner.Store do
   @callback list(state()) :: {:ok, [workflow_id()]} | {:error, term()}
   @callback exists?(workflow_id(), state()) :: boolean()
 
+  @doc "Publish a tagged snapshot only if generation and cursor still match the head."
+  @callback publish_snapshot(
+              workflow_id(),
+              Runic.Runner.Store.Append.position(),
+              binary(),
+              state()
+            ) ::
+              :ok | {:error, term()}
+
   @optional_callbacks [
+    publish_snapshot: 4,
     for_workflow: 2,
     append: 3,
+    append_once: 4,
+    append_with_facts: 4,
+    position: 2,
     stream: 2,
     stream: 3,
     save_snapshot: 4,
     load_snapshot: 2,
     save_fact: 3,
+    save_facts: 2,
     load_fact: 2,
     save_payload: 3,
     load_payload: 2,
@@ -156,6 +206,13 @@ defmodule Runic.Runner.Store do
     list: 1,
     exists?: 2
   ]
+
+  @doc "Return nil for stores without receipt-backed appends."
+  def position(mod, id, state) do
+    if function_exported?(mod, :append_once, 4) and function_exported?(mod, :position, 2),
+      do: mod.position(id, state),
+      else: {:ok, nil}
+  end
 
   @doc "Returns the Store state for one workflow."
   @spec for_workflow(module(), workflow_id(), state()) :: state()

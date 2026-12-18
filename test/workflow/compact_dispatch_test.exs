@@ -45,6 +45,45 @@ defmodule Runic.Workflow.CompactDispatchTest do
     end
   end
 
+  test "a slot refill never builds contexts for active or excess activations" do
+    workflow = probe_workflow(100)
+    [first | _] = workflow |> Workflow.activation_descriptors() |> Enum.take(3)
+    active = MapSet.new([{first.node_hash, first.fact_hash}])
+    assert {^workflow, []} = Workflow.prepare_slots(workflow, 0, active)
+    refute_received {:prepared, _, _}
+
+    assert {^workflow, [a, b]} = Workflow.prepare_slots(workflow, 2, active)
+    assert a.node.hash != first.node_hash and b.node.hash != first.node_hash
+    assert_received {:prepared, _, _}
+    assert_received {:prepared, _, _}
+    refute_received {:prepared, _, _}
+
+    for mode <- [:skip, :defer] do
+      {drained, []} = Workflow.prepare_slots(probe_workflow(5, mode), 2, MapSet.new())
+      refute Workflow.is_runnable?(drained)
+    end
+  end
+
+  test "taking one activation does not enumerate a whole endpoint bucket" do
+    # Only the source bucket is needed for this isolated index traversal.
+    probe = fn width ->
+      w = Workflow.new()
+      keys = MapSet.new(1..width, &{0, &1})
+      graph = %{w.graph | vertices: %{0 => %Fact{}}, edge_index: %{runnable: %{0 => keys}}}
+      stream = Workflow.activation_descriptors(%{w | graph: graph})
+      [%{fact_hash: 0, node_hash: id}] = Enum.take(stream, 1)
+      assert id in 1..width
+      :erlang.garbage_collect()
+      {:reductions, before} = Process.info(self(), :reductions)
+      for _ <- 1..50, do: Enum.take(stream, 1)
+      {:reductions, after_run} = Process.info(self(), :reductions)
+      after_run - before
+    end
+
+    small = probe.(64)
+    assert probe.(65_536) < small * 5
+  end
+
   test "limited preparation invokes only the selected contexts and excludes in-flight work" do
     workflow = probe_workflow(100)
     descriptors = Workflow.activation_descriptors(workflow)
@@ -140,6 +179,23 @@ defmodule Runic.Workflow.CompactDispatchTest do
     assert [1, 2, 3, 1, 3] in Workflow.raw_productions(bounded)
     assert bounded.mapped == eager.mapped
     assert bounded.graph == eager.graph
+  end
+
+  test "fan-in requires the exact origin set even with spurious arrivals" do
+    workflow = ready_batch([3, 1, 3])
+    {_, [r | _]} = Workflow.prepare_for_dispatch(workflow)
+    ctx = r.context.fan_in_context
+    [origin | _] = workflow.mapped[ctx.expected_key]
+    seen = workflow.mapped[ctx.seen_key]
+    extra = Map.put(seen, :spurious, Map.fetch!(seen, origin))
+
+    for invalid <- [extra, Map.delete(extra, origin), Map.delete(seen, origin)] do
+      partial = %{workflow | mapped: Map.put(workflow.mapped, ctx.seen_key, invalid)}
+      assert {^partial, []} = Workflow.Coordinator.finalize(r.node, partial, r)
+    end
+
+    {complete, _} = Workflow.Coordinator.finalize(r.node, workflow, r)
+    assert [3, 1, 3] in Workflow.raw_productions(complete)
   end
 
   test "a compact context prepared before the last arrival finalizes from current state" do

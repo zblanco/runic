@@ -3657,7 +3657,12 @@ defmodule Runic do
     closure = build_closure(closure_source, variable_bindings, __CALLER__)
 
     if Enum.empty?(variable_bindings) do
-      map_hash = Components.fact_hash(source)
+      # The generated branch name also scopes the fan-out and its producers.
+      map_hash =
+        if flat_branches(rewritten_expression),
+          do: Components.fact_hash(normalize_ast(source)),
+          else: Components.fact_hash(source)
+
       map_name = name || default_component_name("map", map_hash)
 
       map_pipeline =
@@ -4387,18 +4392,54 @@ defmodule Runic do
   end
 
   # direct to ast pipeline workflow
-  defp pipeline_workflow_of_map_expression(expression, name) do
-    pipeline_workflow_of_map_expression(
-      quote generated: true do
-        require Runic
-        alias Runic.Workflow
+  defp flat_branches(expression) do
+    {parents, children} =
+      case expression do
+        {[_ | _] = parents, [_ | _] = children} -> {parents, children}
+        [_ | _] = parents -> {parents, []}
+        _ -> {[], []}
+      end
 
-        Runic.workflow(name: unquote(name))
-      end,
-      expression,
-      name
-    )
+    if parents != [] and Enum.all?(parents ++ children, &branch_step?/1), do: {parents, children}
   end
+
+  defp pipeline_workflow_of_map_expression(expression, name) do
+    if parts = flat_branches(expression) do
+      {parents, children} = parts
+      # Use the ordered definition, not source locations or graph enumeration.
+      key = Components.fact_hash({:fan_out, normalize_ast(expression)})
+      branches = Enum.map(parents, &branch_step/1)
+      consumers = Enum.map(children, &branch_step/1)
+
+      quote generated: true do
+        Runic.Workflow.Map.branches(
+          unquote(name),
+          unquote(identity_ast(key)),
+          unquote(branches),
+          unquote(consumers)
+        )
+      end
+    else
+      pipeline_workflow_of_map_expression(
+        quote generated: true do
+          require Runic
+          alias Runic.Workflow
+
+          Runic.workflow(name: unquote(name))
+        end,
+        expression,
+        name
+      )
+    end
+  end
+
+  defp branch_step?({:fn, _, _}), do: true
+  defp branch_step?({:step, _, args}) when is_list(args), do: true
+  defp branch_step?({{:., _, [_, :step]}, _, _}), do: true
+  defp branch_step?(_), do: false
+
+  defp branch_step({:fn, _, _} = expression), do: quote(do: Runic.step(unquote(expression)))
+  defp branch_step(expression), do: expression
 
   defp pipeline_workflow_of_map_expression(wrk_expression, {:fn, _, _} = expression, name) do
     fan_out_hash = Components.fact_hash({:fan_out, expression})

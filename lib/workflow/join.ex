@@ -1,6 +1,6 @@
 defmodule Runic.Workflow.Join do
   alias Runic.Workflow.Components
-  defstruct [:hash, :joins, :required_count]
+  defstruct [:hash, :joins, :required_count, same_input: false]
 
   # The manual Worker can issue the receipt without copying earlier arrivals
   # into the task. Finalize reads their current values after apply.

@@ -10,6 +10,12 @@ defmodule Runic.Runner.Executor.GenStageTest do
   # ---------------------------------------------------------------------------
 
   describe "init/1" do
+    test "rejects invalid pool sizes before starting processes" do
+      for size <- [0, -1, 1.5, :infinity] do
+        assert {:error, :invalid_max_demand} = GenStageExecutor.init(max_demand: size)
+      end
+    end
+
     test "starts producer and consumers" do
       {:ok, state} = GenStageExecutor.init(max_demand: 2)
 
@@ -188,6 +194,49 @@ defmodule Runic.Runner.Executor.GenStageTest do
       runner_name = :"test_runner_gs_exec_#{System.unique_integer([:positive])}"
       start_supervised!({Runic.Runner, name: runner_name})
       %{runner: runner_name}
+    end
+
+    test "Worker slots bound outstanding handles while a consumer is blocked", %{runner: runner} do
+      Process.register(self(), __MODULE__)
+
+      steps =
+        for i <- 1..8 do
+          name = "queued-#{i}"
+
+          Runic.step(
+            fn x ->
+              send(__MODULE__, {:running, self()})
+
+              receive do
+                :release -> x + ^i
+              end
+            end,
+            name: ^name
+          )
+        end
+
+      {:ok, worker} =
+        Runic.Runner.start_workflow(runner, :limited, Runic.workflow(steps: steps),
+          executor: GenStageExecutor,
+          executor_opts: [max_demand: 1, buffer_size: 1],
+          max_concurrency: 4,
+          prepare_slots: true
+        )
+
+      :ok = Runic.Runner.run(runner, :limited, 10)
+      assert_receive {:running, consumer}, 2000
+      assert map_size(:sys.get_state(worker).active_tasks) == 4
+      send(consumer, :release)
+
+      for _ <- 2..8 do
+        assert_receive {:running, ^consumer}, 2000
+        assert map_size(:sys.get_state(worker).active_tasks) <= 4
+        send(consumer, :release)
+      end
+
+      assert_workflow_idle(runner, :limited)
+      {:ok, results} = Runic.Runner.get_results(runner, :limited)
+      assert Enum.sort(results) == Enum.to_list(11..18)
     end
 
     test "basic pipeline produces correct results", %{runner: runner} do
