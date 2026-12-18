@@ -7,7 +7,7 @@ defmodule Runic.Workflow.FactResolver do
   """
 
   alias Runic.Workflow.{Fact, FactRef}
-  alias Runic.Identity
+  alias Runic.{Identity, Workflow}
 
   defstruct [:store, cache: %{}]
 
@@ -46,6 +46,87 @@ defmodule Runic.Workflow.FactResolver do
         resolve_value(ref, value)
     end
   end
+
+  @doc """
+  Resolve all references in a single traversal for full recovery.
+
+  Read every occurrence independently. A bounded index into the newly hydrated
+  facts can reuse verification of identical plain data within this call. Only
+  the finished graph escapes. Missing or invalid rows abort the traversal.
+  """
+  @spec resolve_all(Workflow.t(), {module(), term()}) ::
+          {:ok, Workflow.t()} | {:error, :unresolved_fact}
+  def resolve_all(%Workflow{graph: graph} = workflow, store) do
+    first = :maps.next(:maps.iterator(graph.vertices))
+
+    with {:ok, vertices} <- resolve_vertices(first, graph.vertices, %{}, store) do
+      {:ok, %{workflow | graph: %{graph | vertices: vertices}}}
+    end
+  end
+
+  # Keep the original traversal separate from the updated vertices. No
+  # intermediate list of all vertices or reference hashes is needed.
+  defp resolve_vertices(:none, vertices, _, _), do: {:ok, vertices}
+
+  defp resolve_vertices({key, %FactRef{} = ref, rest}, vertices, verified, {mod, state} = store) do
+    with true <- function_exported?(mod, :load_fact, 2),
+         {:ok, value} <- mod.load_fact(ref.hash, state),
+         {:ok, fact, verified} <- verify_row(ref, value, verified) do
+      resolve_vertices(:maps.next(rest), Map.put(vertices, key, fact), verified, store)
+    else
+      _ -> {:error, :unresolved_fact}
+    end
+  end
+
+  defp resolve_vertices({_, _, rest}, vertices, verified, store) do
+    resolve_vertices(:maps.next(rest), vertices, verified, store)
+  end
+
+  # One slot per leading digest byte. Collisions only evict a candidate.
+  # The prior fact is already in the output graph. Never copy its occurrence
+  # metadata or allow an inline fact to populate a slot.
+  defp verify_row(
+         %FactRef{
+           payload_digest:
+             %Identity{domain: :payload, digest: <<slot, _::binary-size(31)>>} = digest
+         } = ref,
+         value,
+         verified
+       ) do
+    case Map.get(verified, slot) do
+      %Fact{payload_digest: ^digest, value: ^value} = prior ->
+        {:ok, resolved_fact(ref, prior.value), verified}
+
+      _ ->
+        verify_miss(ref, value, verified, slot)
+    end
+  end
+
+  defp verify_row(ref, value, verified), do: verify_miss(ref, value, verified, nil)
+
+  defp verify_miss(ref, value, verified, slot) do
+    with {:ok, fact} <- resolve_value(ref, value) do
+      if is_integer(slot) and reusable?(value) do
+        {:ok, fact, Map.put(verified, slot, fact)}
+      else
+        {:ok, fact, verified}
+      end
+    end
+  rescue
+    Identity.CanonicalError -> {:error, :unresolved_fact}
+  end
+
+  # Exact term equality implies identical v1 bytes for this subset. Keep
+  # custom projections and signed zero (equal on older OTP) on the verifier.
+  defp reusable?(v) when is_atom(v) or is_binary(v) or is_integer(v), do: true
+  defp reusable?(v) when is_float(v), do: v != 0.0
+  defp reusable?(v) when is_list(v), do: Enum.all?(v, &reusable?/1)
+
+  defp reusable?(v) when is_map(v) and not is_struct(v) do
+    :maps.fold(fn k, x, ok -> ok and reusable?(k) and reusable?(x) end, true, v)
+  end
+
+  defp reusable?(_), do: false
 
   @doc "Like `resolve/2` but raises on error."
   @spec resolve!(Fact.t() | FactRef.t(), t()) :: Fact.t()

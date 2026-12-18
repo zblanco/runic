@@ -55,13 +55,15 @@ defimpl Runic.Workflow.Coordinator, for: Runic.Workflow.FanIn do
       {wf, []}
     else
       expected_list = wf.mapped[fctx.expected_key] || []
-      expected_set = MapSet.new(expected_list)
       seen_map = wf.mapped[fctx.seen_key] || %{}
-      seen_set = MapSet.new(Map.keys(seen_map))
 
+      # Partial arrivals usually lack at least one expected origin. Stop there
+      # before allocating a set. The final cardinality check still rejects
+      # extra origins and preserves set semantics for repeated keys.
       ready =
-        not Enum.empty?(expected_set) and
-          MapSet.equal?(expected_set, seen_set)
+        expected_list != [] and
+          Enum.all?(expected_list, &Map.has_key?(seen_map, &1)) and
+          MapSet.size(MapSet.new(expected_list)) == map_size(seen_map)
 
       if ready do
         expected_in_order = Enum.reverse(expected_list)
@@ -106,20 +108,9 @@ defimpl Runic.Workflow.Coordinator, for: Runic.Workflow.FanIn do
         wf = Enum.reduce(derived_events, wf, fn event, w -> Workflow.apply_event(w, event) end)
         wf = Workflow.run_after_hooks(wf, fan_in, reduced_fact)
 
-        # Activate downstream nodes with the reduced fact
-        next = Workflow.next_steps(wf, fan_in)
-
-        wf =
-          Enum.reduce(next, wf, fn step, w ->
-            Workflow.draw_connection(
-              w,
-              reduced_fact,
-              step,
-              Private.connection_for_activatable(step)
-            )
-          end)
-
-        {wf, derived_events}
+        # A replay cut immediately after reduction must retain its consumers.
+        {wf, activations} = Private.activate_downstream_with_events(wf, fan_in, reduced_fact)
+        {wf, derived_events ++ activations}
       else
         {wf, []}
       end

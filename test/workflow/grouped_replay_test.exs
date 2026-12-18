@@ -69,6 +69,35 @@ defmodule Runic.Workflow.GroupedReplayTest do
              |> Workflow.raw_productions(:sum) == [16]
     end
 
+    test "streams a legacy group across page boundaries and flushes the last component" do
+      [a, b, sum] = Workflow.build_log(grouped_workflow())
+      pages = [[a, b, %{sum | to: :a}], [%{sum | to: :b}]]
+
+      for mode <- [:full, :ref] do
+        stream = Stream.flat_map(pages, & &1)
+        rebuilt = Workflow.from_events(stream, nil, fact_mode: mode)
+        assert edge_inventory(rebuilt, :flow) == edge_inventory(grouped_workflow(), :flow)
+
+        assert [16] ==
+                 rebuilt |> Workflow.react_until_satisfied(5) |> Workflow.raw_productions(:sum)
+      end
+    end
+
+    test "stops reading a journal at the first invalid runtime event and releases the source" do
+      stream =
+        Stream.resource(
+          fn -> 0 end,
+          fn
+            0 -> {[:invalid_event], 1}
+            1 -> flunk("read beyond the invalid event")
+          end,
+          fn _ -> send(self(), :closed) end
+        )
+
+      assert_raise FunctionClauseError, fn -> Workflow.from_events(stream) end
+      assert_received :closed
+    end
+
     test "keeps a legacy single-parent event compatible" do
       parent = Runic.step(fn value -> value + 1 end, name: :parent)
       child = Runic.step(fn value -> value * 2 end, name: :child)
