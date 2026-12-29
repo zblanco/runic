@@ -1997,6 +1997,19 @@ defmodule Runic.Workflow do
   defp component_event_identity(%ComponentAdded{name: name}), do: {:name, name}
 
   defp add_component_event(workflow, component, %ComponentAdded{} = event) do
+    # Old keyword factories could share a condition or reaction across
+    # different bindings. An existing path cannot safely represent both.
+    if match?(%Rule{legacy_node_ids: ids} when is_map(ids), component) and
+         not Map.has_key?(workflow.graph.vertices, component.hash) do
+      for id <- [component.condition_hash, component.reaction_hash],
+          Map.has_key?(workflow.graph.vertices, id) do
+        raise Runic.Workflow.ReplayError,
+          event: ComponentAdded,
+          node_hash: id,
+          reason: :ambiguous_replay_node
+      end
+    end
+
     case Map.get(event, :connections) do
       connections when is_list(connections) and connections != [] ->
         add(workflow, component,
@@ -2060,6 +2073,10 @@ defmodule Runic.Workflow do
     end
   end
 
+  defp producer_ids(%Rule{condition_hash: condition, reaction_hash: reaction})
+       when not is_nil(reaction),
+       do: %{condition: condition, reaction: reaction}
+
   defp producer_ids(_), do: nil
 
   defp single_mapper(graph) do
@@ -2071,6 +2088,13 @@ defmodule Runic.Workflow do
       _ -> nil
     end
   end
+
+  # Existing execution events address the original AST-based node identities.
+  defp restore_producer_ids(%Rule{legacy_node_ids: ids} = rule, nil) when is_map(ids),
+    do: Rule.put_node_ids(rule, ids)
+
+  defp restore_producer_ids(%Rule{} = rule, %{condition: _, reaction: _} = ids),
+    do: Rule.put_node_ids(rule, ids)
 
   defp restore_producer_ids(component, nil), do: component
 
@@ -2224,6 +2248,9 @@ defmodule Runic.Workflow do
   When a `base_workflow` is provided, applies the complete event tail to that
   graph. This preserves structure and accepted progress from the snapshot.
 
+  Raises `Runic.Workflow.ReplayError` if an activation or production refers to
+  an unknown node. Older definitions may lack the original producer identities.
+
   This is the primary recovery path for event-sourced stores using
   `append/3` and `stream/2`.
 
@@ -2264,6 +2291,8 @@ defmodule Runic.Workflow do
     fact_mode = Keyword.get(opts, :fact_mode, :full)
 
     fold_events(events, base_workflow || new(), fn workflow, event ->
+      validate_replay_node!(workflow, event)
+
       case event do
         %{__struct__: module}
         when module in [
@@ -2284,6 +2313,33 @@ defmodule Runic.Workflow do
           apply_event(workflow, event)
       end
     end)
+  end
+
+  # A dropped edge can make unfinished work look complete. Check while
+  # folding, before a later component removal could hide a valid producer.
+  defp validate_replay_node!(wf, %{__struct__: module, node_hash: hash})
+       when module in [RunnableActivated, ActivationConsumed, ActivationSuppressed],
+       do: require_replay_node!(wf, module, hash)
+
+  defp validate_replay_node!(wf, %ConditionSatisfied{condition_hash: hash}),
+    do: require_replay_node!(wf, ConditionSatisfied, hash)
+
+  defp validate_replay_node!(_, %FactProduced{producer_label: :input}), do: :ok
+
+  defp validate_replay_node!(wf, %FactProduced{ancestry: {hash, _}}),
+    do: require_replay_node!(wf, FactProduced, hash)
+
+  defp validate_replay_node!(wf, %FanInCompleted{fan_in_hash: hash}),
+    do: require_replay_node!(wf, FanInCompleted, hash)
+
+  defp validate_replay_node!(wf, %FanOutFactEmitted{fan_out_hash: hash}),
+    do: require_replay_node!(wf, FanOutFactEmitted, hash)
+
+  defp validate_replay_node!(_, _), do: :ok
+
+  defp require_replay_node!(wf, event, hash) do
+    unless Map.has_key?(wf.graph.vertices, hash),
+      do: raise(Runic.Workflow.ReplayError, event: event, node_hash: hash)
   end
 
   # Rebuild getter_fn for :meta_ref edges during from_log restoration

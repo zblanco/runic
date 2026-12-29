@@ -9,7 +9,7 @@ defmodule Runic.Workflow.ComponentAdded do
   `join_parents: true` records the shared all-input Join used by grouped
   `add_steps/2` construction. Older events default to their existing connection
   behavior. Explicit grouped events are not merged as legacy parent records.
-  `node_ids` preserves producer identities inside a single-step map or reduce
+  `node_ids` preserves producer identities inside a rule, single-step map or reduce
   when evaluating the closure changes its compiled AST or binding metadata.
   The `source` and `bindings` fields remain as a compatibility path for older
   component events.

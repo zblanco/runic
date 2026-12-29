@@ -683,6 +683,9 @@ defmodule Runic.Runner do
 
   Loads persisted workflow state from the configured store and starts a new
   Worker. Event-sourced stores are replayed through `Workflow.from_events/2`.
+  If a replay event addresses an unknown or ambiguous node, recovery returns
+  `{:error, {reason, event_module, node_hash}}` before starting the Worker.
+  The reason is `:unknown_replay_node` or `:ambiguous_replay_node`.
   Stores that implement snapshots plus cursor-aware replay can resume from a
   saved workflow snapshot and replay only events after its cursor.
 
@@ -720,6 +723,8 @@ defmodule Runic.Runner do
       opts = Keyword.put(opts, :resume_position, position)
       resume_at_position(runner, workflow_id, store_mod, store_state, opts)
     end
+  rescue
+    e in Workflow.ReplayError -> {:error, {e.reason, e.event, e.node_hash}}
   end
 
   defp resume_at_position(runner, workflow_id, store_mod, store_state, opts) do

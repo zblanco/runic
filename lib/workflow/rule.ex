@@ -6,6 +6,7 @@ defmodule Runic.Workflow.Rule do
             arity: nil,
             workflow: nil,
             closure: nil,
+            legacy_node_ids: nil,
             condition_hash: nil,
             reaction_hash: nil,
             hash: nil,
@@ -26,6 +27,7 @@ defmodule Runic.Workflow.Rule do
           arity: arity(),
           workflow: Workflow.t(),
           hash: Runic.Identity.t() | integer() | binary(),
+          legacy_node_ids: map() | nil,
           condition_hash: Runic.Identity.t() | integer() | binary(),
           reaction_hash: Runic.Identity.t() | integer() | binary(),
           closure: Closure.t() | nil,
@@ -34,6 +36,31 @@ defmodule Runic.Workflow.Rule do
 
   def new(opts \\ []) do
     struct!(__MODULE__, opts)
+  end
+
+  @doc false
+  def put_node_ids(%{condition_hash: c, reaction_hash: r} = rule, %{condition: c, reaction: r}),
+    do: rule
+
+  def put_node_ids(rule, ids) do
+    graph =
+      rule.workflow.graph
+      |> replace_node(rule.condition_hash, ids.condition)
+      |> replace_node(rule.reaction_hash, ids.reaction)
+
+    %{
+      rule
+      | workflow: %{rule.workflow | graph: graph},
+        condition_hash: ids.condition,
+        reaction_hash: ids.reaction
+    }
+  end
+
+  defp replace_node(graph, hash, hash), do: graph
+
+  defp replace_node(graph, old, new) do
+    node = Map.fetch!(graph.vertices, old)
+    Multigraph.replace_vertex(graph, node, %{node | hash: new})
   end
 
   @spec check(Runic.Workflow.Rule.t(), any) :: boolean

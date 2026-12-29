@@ -207,7 +207,7 @@ defmodule Runic.Workflow.ChildJoinInputScopeTest do
     end
   end
 
-  test "lazy FactRef-only old contribution cannot pair with a new execution root" do
+  test "lazy replay preserves a waiting contribution that cannot pair with a new execution root" do
     original = reverse()
     {first, _} = Workflow.execute(original, 6, scheduler_policies: [{:b12, %{on_failure: :skip}}])
     runner = :"lazy_join_roots_#{System.unique_integer([:positive])}"
@@ -234,8 +234,17 @@ defmodule Runic.Workflow.ChildJoinInputScopeTest do
         &(is_struct(&1, Runic.Workflow.Fact) or is_struct(&1, Runic.Workflow.FactRef))
       )
 
-    assert facts != []
-    assert Enum.all?(facts, &is_struct(&1, Runic.Workflow.FactRef))
+    # A lost rule identity used to discard this Join edge during replay.
+    # Join inputs must be hot, unrelated history must remain cold.
+    assert [%{v1: %{hash: hash}, v2: %{hash: join}}] = Multigraph.edges(first.graph, by: :joined)
+
+    assert [%{v1: %{hash: ^hash}, v2: %{hash: ^join}}] =
+             Multigraph.edges(resumed.graph, by: :joined)
+
+    assert [%Runic.Workflow.Fact{value: 106, hash: ^hash}] =
+             Enum.filter(facts, &is_struct(&1, Runic.Workflow.Fact))
+
+    assert Enum.any?(facts, &is_struct(&1, Runic.Workflow.FactRef))
 
     for input <- [10, 20] do
       {:ok, id} = Runic.Runner.start_execution(runner, :wf, input)
