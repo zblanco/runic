@@ -49,6 +49,23 @@ defmodule Runic.Runner.RunnerTest do
   end
 
   describe "store access" do
+    test "restarting under one name replaces the store module and options" do
+      name = Module.concat(__MODULE__, Restarted)
+      start_supervised!({Runic.Runner, name: name})
+      assert {Runic.Runner.Store.ETS, _} = Runic.Runner.get_store(name)
+      stop_supervised!(Runic.Runner)
+
+      for repo <- [:first, :second] do
+        start_supervised!(
+          {Runic.Runner,
+           name: name, store: Runic.TestSupport.StatelessStore, store_opts: [repo: repo]}
+        )
+
+        assert {Runic.TestSupport.StatelessStore, %{repo: ^repo}} = Runic.Runner.get_store(name)
+        stop_supervised!(Runic.Runner)
+      end
+    end
+
     test "get_store returns the store module and state" do
       runner_name = :"test_runner_#{System.unique_integer([:positive])}"
       start_supervised!({Runic.Runner, name: runner_name})
@@ -83,6 +100,23 @@ defmodule Runic.Runner.RunnerTest do
       runner_name = :"test_runner_#{System.unique_integer([:positive])}"
       start_supervised!({Runic.Runner, name: runner_name})
       assert Runic.Runner.get_results(runner_name, :nonexistent) == {:error, :not_found}
+    end
+
+    test "project reads on the Worker and contains a failing reader" do
+      name = Module.concat(__MODULE__, Projection)
+      start_supervised!({Runic.Runner, name: name})
+      assert {:error, :not_found} = Runic.Runner.project(name, :wf, & &1.name)
+      assert {:error, :not_found} = Runic.Runner.project_saved(name, :wf, & &1.name)
+      graph = Runic.workflow(name: :sample, steps: [Runic.step(fn n -> n + 1 end, name: :inc)])
+      {:ok, pid} = Runic.Runner.start_workflow(name, :wf, graph)
+      assert {:ok, {^pid, :sample}} = Runic.Runner.project(name, :wf, &{self(), &1.name})
+      assert {:error, :unsupported_store} = Runic.Runner.project_saved(name, :wf, & &1.name)
+
+      assert {:error, :projection_failed} =
+               Runic.Runner.project(name, :wf, fn _ -> raise "bad query" end)
+
+      assert {:ok, :sample} = Runic.Runner.project(name, :wf, & &1.name)
+      assert Runic.Runner.lookup(name, :wf) == pid
     end
 
     test "get_workflow returns {:error, :not_found} for non-existent workflow" do

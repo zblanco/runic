@@ -8,6 +8,26 @@ defmodule Runic.Workflow.RehydrationTest do
   alias Runic.Workflow.Events.{ActivationConsumed, FactProduced}
   alias Runic.Runner.Store.ETS
 
+  test "sharing recovered vertex IDs preserves every index and the next reaction" do
+    decoded =
+      build_chain_workflow()
+      |> Workflow.react_until_satisfied(5)
+      |> :erlang.term_to_binary()
+      |> :erlang.binary_to_term()
+
+    shared = Rehydration.share_vertex_ids(decoded)
+    assert shared === decoded
+    assert Rehydration.share_vertex_ids(shared) === shared
+    assert :erts_debug.size(shared.graph) < :erts_debug.size(decoded.graph)
+    assert :erts_debug.flat_size(shared.graph) == :erts_debug.flat_size(decoded.graph)
+
+    next = fn graph ->
+      graph |> Workflow.react_until_satisfied(11) |> Workflow.raw_productions() |> Enum.sort()
+    end
+
+    assert next.(shared) == next.(decoded)
+  end
+
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------

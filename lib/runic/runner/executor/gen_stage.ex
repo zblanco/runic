@@ -2,9 +2,10 @@ defmodule Runic.Runner.Executor.GenStage do
   @moduledoc """
   GenStage-based executor providing demand-driven dispatch with back-pressure.
 
-  Uses a GenStage Producer + Consumer pool architecture. The Producer buffers
-  work items and Consumers pull them on demand, providing natural back-pressure
-  that prevents the Worker from overwhelming available compute.
+  Each Worker owns a Producer and Consumer pool. The Worker limits outstanding
+  handles with `max_concurrency`. Consumers pull from the Producer on demand.
+  Calling `dispatch/3` directly bypasses the Worker limit. Bound submissions
+  at the caller in that case.
 
   Each consumer processes one work item at a time (`max_demand: 1`). The number
   of consumers controls the concurrency level. Work items that arrive when all
@@ -12,8 +13,9 @@ defmodule Runic.Runner.Executor.GenStage do
 
   ## Options
 
-    * `:max_demand` — number of concurrent consumers (default: `System.schedulers_online()`)
-    * `:buffer_size` — producer event buffer size (default: `:infinity`)
+    * `:max_demand` — positive consumer count per Worker (default: `System.schedulers_online()`)
+    * `:buffer_size` — GenStage event buffer size (default: `:infinity`).
+      This excludes the internal pending queue and the Producer mailbox.
 
   ## Architecture
 
@@ -49,6 +51,14 @@ defmodule Runic.Runner.Executor.GenStage do
     max_demand = Keyword.get(opts, :max_demand, System.schedulers_online())
     buffer_size = Keyword.get(opts, :buffer_size, :infinity)
 
+    if is_integer(max_demand) and max_demand > 0 do
+      start_pool(max_demand, buffer_size)
+    else
+      {:error, :invalid_max_demand}
+    end
+  end
+
+  defp start_pool(max_demand, buffer_size) do
     {:ok, producer} =
       Runic.Runner.Executor.GenStage.Producer.start_link(buffer_size: buffer_size)
 

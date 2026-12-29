@@ -15,6 +15,122 @@ defmodule Runic.Runner.PersistenceFailureTest do
     %{store: store}
   end
 
+  test "a lost reply freezes the exact prefix while later work gets a new intent", ctx do
+    runner = start_runner(ctx.store, Runic.TestSupport.ReceiptStore)
+    {worker, barrier} = start_blocked_workflow(runner)
+    original = :sys.get_state(worker)
+    FailingStore.fail(ctx.store, :drop_reply)
+    assert {:error, {:persistence_failed, :outcome_unknown}} = Runner.checkpoint(runner, :wf)
+    assert :sys.get_state(worker).event_cursor == original.event_cursor
+    committed = FailingStore.data(ctx.store).cursors.wf
+    assert committed > original.event_cursor
+
+    # Allow a new result before retrying the unacknowledged batch at idle.
+    send(barrier, :release)
+    assert_receive {:idle, :saved}, 5_000
+    data = FailingStore.data(ctx.store)
+
+    assert [
+             {:attempt, _, build},
+             {:attempt, first, prefix},
+             {:attempt, first, prefix},
+             {:attempt, second, suffix}
+           ] = data.calls
+
+    assert prefix == Enum.reverse(original.uncommitted_events)
+    assert suffix != []
+    assert first.operation_id != second.operation_id
+    assert second.expected_cursor == committed
+    assert data.events.wf == build ++ prefix ++ suffix
+    assert :sys.get_state(worker).event_cursor == data.cursors.wf
+    assert :sys.get_state(worker).retry_append == nil
+    :ok = Runner.checkpoint(runner, :wf)
+    assert FailingStore.data(ctx.store).calls == data.calls
+  end
+
+  test "a lost suffix reply retries only the tail and hooks see chronological events", ctx do
+    runner = start_runner(ctx.store, Runic.TestSupport.ReceiptStore)
+    parent = self()
+
+    hooks = [
+      on_dispatch: fn
+        %{node: %{name: :barrier}}, state -> send(parent, {:prepared, state.uncommitted_events})
+        _, _ -> :ok
+      end,
+      on_persistence_error: fn op, _, state -> send(parent, {op, state.uncommitted_events}) end
+    ]
+
+    {_worker, barrier} = start_blocked_workflow(runner, hooks: hooks)
+    assert_receive {:prepared, prefix}
+    assert length(prefix) > 1
+    FailingStore.fail(ctx.store, :drop_reply)
+    assert {:error, {:persistence_failed, :outcome_unknown}} = Runner.checkpoint(runner, :wf)
+    assert_receive {:checkpoint, ^prefix}
+    committed = FailingStore.data(ctx.store).cursors.wf
+
+    # Prefix retry succeeds from the existing receipt. Lose the acknowledgement
+    # for the first append that actually advances the head.
+    FailingStore.fail(ctx.store, :drop_reply)
+    send(barrier, :release)
+    assert_receive {:save, suffix}, 5000
+    assert_receive {:idle, {:error, {:persistence_failed, :outcome_unknown}}}, 5000
+    assert length(suffix) > 1
+
+    assert {:ok, %{event_cursor: ^committed, pending_events: count}} =
+             Runner.persistence_status(runner, :wf)
+
+    assert count == length(suffix)
+    assert :ok = Runner.checkpoint(runner, :wf)
+    data = FailingStore.data(ctx.store)
+
+    assert [
+             {:attempt, _, build},
+             {:attempt, first, ^prefix},
+             {:attempt, first, ^prefix},
+             {:attempt, second, ^suffix},
+             {:attempt, second, ^suffix}
+           ] = data.calls
+
+    assert second.expected_cursor == committed
+    assert first.operation_id != second.operation_id
+    assert data.events.wf == build ++ prefix ++ suffix
+
+    assert {:ok, %{status: :saved, pending_events: 0, event_cursor: head}} =
+             Runner.persistence_status(runner, :wf)
+
+    assert head == data.cursors.wf
+  end
+
+  test "outbox omits uncommitted work and rejects ambiguous or invalid projections", ctx do
+    runner = start_runner(ctx.store, Runic.TestSupport.ReceiptStore)
+    {_, barrier} = start_blocked_workflow(runner)
+    opts = [scope: "tenant", project: fn _ -> [{"command", 1}] end]
+    assert {:error, :busy} = Runner.Outbox.pending(runner, :wf, opts)
+    FailingStore.fail(ctx.store, :drop_reply)
+    send(barrier, :release)
+    assert_receive {:idle, {:error, {:persistence_failed, :outcome_unknown}}}, 5_000
+
+    assert {:error, {:persistence_failed, :outcome_unknown}} =
+             Runner.Outbox.pending(runner, :wf, opts)
+
+    assert :ok = Runner.checkpoint(runner, :wf)
+    assert {:ok, [%{key: key}]} = Runner.Outbox.pending(runner, :wf, opts)
+
+    assert {:ok, [%{key: other}]} =
+             Runner.Outbox.pending(runner, :wf, Keyword.put(opts, :scope, "other"))
+
+    refute key == other
+
+    for invalid <- [nil, [{"", 4}], [{"same", 1}, {"same", 2}]] do
+      assert {:error, :invalid_outbox} =
+               Runner.Outbox.pending(
+                 runner,
+                 :wf,
+                 Keyword.put(opts, :project, fn _ -> invalid end)
+               )
+    end
+  end
+
   test "failed checkpoint retains events and successful retry acknowledges the Store cursor",
        ctx do
     runner = start_runner(ctx.store)
@@ -92,6 +208,52 @@ defmodule Runic.Runner.PersistenceFailureTest do
       send(barrier, :release)
       assert_receive {:idle, :saved}, 5_000
     end
+  end
+
+  test "a lost middle group, payload failure and lost append retry the same complete prefix",
+       ctx do
+    runner = start_runner(ctx.store, Runic.TestSupport.GroupedFactStore)
+    parent = self()
+    graph = Workflow.new() |> Workflow.add(Runic.map(fn n -> n * 2 end, name: :double))
+
+    {:ok, worker} =
+      Runner.start_workflow(runner, :wf, graph,
+        checkpoint_strategy: :manual,
+        hooks: [on_idle: fn state -> send(parent, {:idle, state.persistence}) end]
+      )
+
+    original = FailingStore.data(ctx.store)
+    FailingStore.fail(ctx.store, :lose_group)
+    :ok = Runner.run(runner, :wf, Enum.to_list(1..135))
+    assert_receive {:idle, {:error, {:persistence_failed, :outcome_unknown}}}, 5_000
+    partial = FailingStore.data(ctx.store)
+    assert [second, first] = partial.groups
+    assert length(first) == 64 and length(second) == 64
+    assert partial.events == original.events
+    assert partial.payloads == %{}
+    pending = :sys.get_state(worker).uncommitted_events
+    pairs = for %FactProduced{} = event <- Enum.reverse(pending), do: {event.hash, event.value}
+    assert length(pairs) > 128
+    assert Enum.take(pairs, 128) == first ++ second
+
+    FailingStore.fail(ctx.store, :save_payload)
+    assert {:error, {:persistence_failed, :storage_unavailable}} = Runner.checkpoint(runner, :wf)
+    assert FailingStore.data(ctx.store).events == original.events
+    assert :sys.get_state(worker).uncommitted_events == pending
+
+    FailingStore.recover(ctx.store)
+    FailingStore.fail(ctx.store, :drop_reply)
+    assert {:error, {:persistence_failed, :outcome_unknown}} = Runner.checkpoint(runner, :wf)
+    accepted = FailingStore.data(ctx.store)
+    assert accepted.facts == Map.new(pairs)
+    assert :sys.get_state(worker).uncommitted_events == pending
+    assert :ok = Runner.checkpoint(runner, :wf)
+    final = FailingStore.data(ctx.store)
+    assert final.events == accepted.events
+    assert final.facts == accepted.facts
+    assert :sys.get_state(worker).uncommitted_events == []
+    assert :sys.get_state(worker).event_cursor == final.cursors.wf
+    assert_resolvable_stream(ctx.store)
   end
 
   test "failed append after value saves retries original values rather than nil", ctx do
@@ -418,7 +580,7 @@ defmodule Runic.Runner.PersistenceFailureTest do
              Runner.persistence_status(runner, :wf)
 
     assert count == length(workflow.uncommitted_events)
-    assert :sys.get_state(worker).uncommitted_events == Enum.reverse(workflow.uncommitted_events)
+    assert :sys.get_state(worker).uncommitted_events == workflow.uncommitted_events
     FailingStore.fail(ctx.store, :append)
     assert {:error, _} = Runner.checkpoint(runner, :wf)
     FailingStore.recover(ctx.store)

@@ -109,6 +109,7 @@ defmodule Runic.Runner.Worker do
     :scheduler_state,
     :runnable_order,
     prepare_one: false,
+    prepare_slots: false,
     dispatch_mode: :automatic,
     status: :idle,
     admission_causes: [],
@@ -121,6 +122,12 @@ defmodule Runic.Runner.Worker do
     cycle_count: 0,
     started_at: nil,
     event_cursor: 0,
+    store_generation: nil,
+    retry_append: nil,
+    snapshot_strategy: :never,
+    atomic_facts: false,
+    events_since_snapshot: 0,
+    # Newest first internally, matching Workflow. Store batches and hook views are chronological.
     uncommitted_events: [],
     persistence: :pending,
     executions: %{},
@@ -178,6 +185,24 @@ defmodule Runic.Runner.Worker do
     workflow = Keyword.fetch!(opts, :workflow) |> Runic.Workflow.Batch.validate!()
     resumed = Keyword.get(opts, :resumed, false)
 
+    workflow =
+      if resumed and Keyword.get(opts, :share_vertex_ids, false) do
+        Runic.Workflow.Rehydration.share_vertex_ids(workflow)
+      else
+        workflow
+      end
+
+    workflow =
+      case resumed && Keyword.get(opts, :share_on_resume) do
+        fun when is_function(fun, 1) ->
+          shared = fun.(workflow)
+          if shared !== workflow, do: raise(ArgumentError, "sharing changed the resumed workflow")
+          shared
+
+        _ ->
+          workflow
+      end
+
     workflow = maybe_apply_resume_options(workflow, opts, resumed)
 
     {store_mod, store_state} = Runic.Runner.get_store(runner)
@@ -228,10 +253,14 @@ defmodule Runic.Runner.Worker do
     order = Keyword.get(opts, :runnable_order)
 
     # Ordering, transforms and custom schedulers can require all candidates.
-    prepare_one =
-      Keyword.get(opts, :prepare_one) == true and mode == :manual and
-        scheduler == Runic.Runner.Scheduler.Default and is_nil(order) and
+    prefix_allowed =
+      scheduler == Runic.Runner.Scheduler.Default and is_nil(order) and
         is_nil(Map.get(hooks, :transform_runnables))
+
+    prepare_one = prefix_allowed and mode == :manual and Keyword.get(opts, :prepare_one) == true
+
+    prepare_slots =
+      prefix_allowed and mode == :automatic and Keyword.get(opts, :prepare_slots) == true
 
     {:ok, task_scope} =
       Runic.TaskScope.start(
@@ -258,6 +287,8 @@ defmodule Runic.Runner.Worker do
       max_concurrency: Keyword.get(opts, :max_concurrency, System.schedulers_online()),
       on_complete: Keyword.get(opts, :on_complete),
       checkpoint_strategy: Keyword.get(opts, :checkpoint_strategy, :every_cycle),
+      atomic_facts: Keyword.get(opts, :atomic_facts) == true,
+      snapshot_strategy: Keyword.get(opts, :snapshot_strategy, :never),
       resolver: resolver,
       started_at: System.monotonic_time(:millisecond),
       executor: executor,
@@ -268,13 +299,14 @@ defmodule Runic.Runner.Worker do
       scheduler_state: scheduler_state,
       runnable_order: order,
       prepare_one: prepare_one,
+      prepare_slots: prepare_slots,
       dispatch_mode: mode,
       hooks: hooks,
       promise_opts: promise_opts
     }
 
     # Persist initial build events for event-sourced stores (skip on resume)
-    case maybe_persist_build_log(state, resumed) do
+    case initialize_persistence(state, resumed, Keyword.get(opts, :resume_position)) do
       {:ok, state} ->
         state =
           if state.workflow.uncommitted_events == [],
@@ -388,6 +420,27 @@ defmodule Runic.Runner.Worker do
   def handle_call({:get_results, opts}, _from, state) do
     component_names = Keyword.get(opts, :components)
     {:reply, {:ok, Workflow.results(state.workflow, component_names, opts)}, state}
+  end
+
+  def handle_call({:project, fun}, _from, state) when is_function(fun, 1) do
+    {:reply, {:ok, fun.(state.workflow)}, state}
+  catch
+    _, _ -> {:reply, {:error, :projection_failed}, state}
+  end
+
+  def handle_call({:project_saved, project}, _from, state) do
+    reply = with {:ok, pos} <- saved_position(state), do: {:ok, pos, project.(state.workflow)}
+    {:reply, reply, state}
+  catch
+    _, _ -> {:reply, {:error, :projection_failed}, state}
+  end
+
+  def handle_call({:outbox_ack, expected, input}, _from, state) do
+    case saved_position(state) do
+      {:ok, ^expected} -> {:reply, :ok, state, {:continue, {:admit_execution, input, []}}}
+      {:ok, _} -> {:reply, {:error, :workflow_changed}, state}
+      error -> {:reply, error, state}
+    end
   end
 
   def handle_call(:get_workflow, _from, state) do
@@ -504,6 +557,31 @@ defmodule Runic.Runner.Worker do
   def handle_continue({:admit_execution, input_fact, opts}, state) do
     {:noreply, admit_input(state, input_fact, opts)}
   end
+
+  defp saved_position(%{store_generation: nil}), do: {:error, :unsupported_store}
+  defp saved_position(%{status: :running}), do: {:error, :busy}
+  defp saved_position(%{admission_causes: [_ | _]}), do: {:error, :admission_stopped}
+  defp saved_position(%{dispatch_mode: :manual}), do: {:error, :manual_dispatch}
+  defp saved_position(%{persistence: {:error, reason}}), do: {:error, reason}
+
+  defp saved_position(
+         %{
+           persistence: :saved,
+           workflow: %{uncommitted_events: []},
+           uncommitted_events: [],
+           store: {mod, st}
+         } = state
+       ) do
+    expected = %{generation: state.store_generation, cursor: state.event_cursor}
+
+    case mod.position(state.id, st) do
+      {:ok, ^expected} when expected.cursor > 0 -> {:ok, expected}
+      {:ok, _} -> {:error, :workflow_changed}
+      error -> error
+    end
+  end
+
+  defp saved_position(_), do: {:error, :workflow_not_saved}
 
   defp admit_input(state, input, opts) do
     policies = merge_runtime_policies(opts, state.workflow.scheduler_policies)
@@ -1101,6 +1179,17 @@ defmodule Runic.Runner.Worker do
 
   defp prepare_candidates(%{prepare_one: true, workflow: workflow}, 1),
     do: Workflow.prepare_one(workflow)
+
+  defp prepare_candidates(%{prepare_slots: true} = state, :all) do
+    # The same node can have many distinct in-flight map occurrences.
+    active =
+      MapSet.new(state.dispatched_units, fn {_ref, {:runnable, r}} ->
+        {r.node.hash, r.input_fact.hash}
+      end)
+
+    slots = max(0, state.max_concurrency - map_size(state.active_tasks))
+    Workflow.prepare_slots(state.workflow, slots, active)
+  end
 
   defp prepare_candidates(state, _limit), do: Workflow.prepare_for_dispatch(state.workflow)
 
@@ -1823,8 +1912,18 @@ defmodule Runic.Runner.Worker do
 
   defp invoke_hook(hooks, key, args) do
     case Map.get(hooks, key) do
-      nil -> :ok
-      hook when is_function(hook) -> safe_invoke_hook(hook, args)
+      nil ->
+        :ok
+
+      hook when is_function(hook) ->
+        # Preserve the original event order in the public hook state only
+        # when a hook actually observes the Worker.
+        args =
+          List.update_at(args, -1, fn state ->
+            %{state | uncommitted_events: Enum.reverse(state.uncommitted_events)}
+          end)
+
+        safe_invoke_hook(hook, args)
     end
   end
 
@@ -1892,18 +1991,33 @@ defmodule Runic.Runner.Worker do
 
   # --- Fact Persistence ---
 
-  defp flush_pending_facts(events, store_mod, store_state) do
-    Enum.reduce_while(events, :ok, fn
-      %FactProduced{} = event, :ok ->
-        with :ok <- save_fact(event, store_mod, store_state),
-             :ok <- save_payload(event, store_mod, store_state) do
-          {:cont, :ok}
-        else
-          {:error, _} = error -> {:halt, error}
-        end
+  defp flush_pending_facts(events, mod, st) do
+    facts = Stream.filter(events, &is_struct(&1, FactProduced))
 
-      _event, :ok ->
-        {:cont, :ok}
+    if function_exported?(mod, :save_fact, 3) and function_exported?(mod, :save_facts, 2) do
+      groups =
+        facts
+        |> Stream.map(&{&1.hash, &1.value})
+        |> Runic.Runner.Store.FactBatch.stream()
+
+      with :ok <- save_each(groups, &mod.save_facts(&1, st)) do
+        if function_exported?(mod, :save_payload, 3),
+          do: save_each(facts, &save_payload(&1, mod, st)),
+          else: :ok
+      end
+    else
+      save_each(facts, fn event ->
+        with :ok <- save_fact(event, mod, st), do: save_payload(event, mod, st)
+      end)
+    end
+  end
+
+  defp save_each(rows, save) do
+    Enum.reduce_while(rows, :ok, fn row, _ ->
+      case save.(row) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
     end)
   end
 
@@ -1925,13 +2039,6 @@ defmodule Runic.Runner.Worker do
 
   defp save_payload(_event, _mod, _st), do: :ok
 
-  defp strip_fact_values(events) do
-    Enum.map(events, fn
-      %FactProduced{} = e -> %{e | value: nil}
-      other -> other
-    end)
-  end
-
   # --- Checkpointing ---
 
   defp maybe_checkpoint(%{store: nil} = state), do: state
@@ -1952,6 +2059,35 @@ defmodule Runic.Runner.Worker do
 
   # --- Persistence ---
 
+  defp initialize_persistence(%{store: {mod, st}, id: id} = state, resumed, expected) do
+    case Runic.Runner.Store.position(mod, id, st) do
+      {:ok, nil} ->
+        maybe_persist_build_log(state, resumed)
+
+      {:ok, actual} when resumed and actual != expected ->
+        {:error, :stream_changed_during_resume, state}
+
+      {:ok, %{cursor: cursor}} when not resumed and cursor != 0 ->
+        {:error, :stream_already_exists, state}
+
+      {:ok, %{cursor: cursor, generation: generation}} ->
+        maybe_persist_build_log(
+          %{state | event_cursor: cursor, store_generation: generation},
+          resumed
+        )
+
+      {:error, reason} ->
+        {:error, {:persistence_failed, reason}, state}
+    end
+  end
+
+  defp append_intent(state) do
+    Runic.Runner.Store.Append.new(%{
+      cursor: state.event_cursor,
+      generation: state.store_generation
+    })
+  end
+
   defp maybe_persist_build_log(
          %{store: {store_mod, store_state}, id: id, workflow: wf} = state,
          resumed
@@ -1961,9 +2097,11 @@ defmodule Runic.Runner.Worker do
 
       result =
         Telemetry.store_span(:build, %{workflow_id: id}, fn ->
-          if build_events == [],
-            do: {:ok, 0},
-            else: store_mod.append(id, build_events, store_state)
+          cond do
+            build_events == [] -> {:ok, 0}
+            is_nil(state.store_generation) -> store_mod.append(id, build_events, store_state)
+            true -> store_mod.append_once(id, build_events, append_intent(state), store_state)
+          end
         end)
 
       acknowledge_persistence(result, state, :build)
@@ -1976,16 +2114,18 @@ defmodule Runic.Runner.Worker do
     {store_mod, _store_state} = state.store
 
     if Runic.Runner.Store.supports_stream?(store_mod) do
-      # Workflow buffers are reversed; the Worker owns a chronological retry batch.
-      events = Enum.reverse(workflow.uncommitted_events) ++ lifecycle_events
+      # Copy only this result's cells. Its lifecycle events follow the graph
+      # events in the log, so they precede them in the reversed buffer.
+      events = workflow.uncommitted_events
+      pending = Enum.reverse(lifecycle_events, events ++ state.uncommitted_events)
 
       state = %{
         state
         | workflow: %{workflow | uncommitted_events: []},
-          uncommitted_events: state.uncommitted_events ++ events
+          uncommitted_events: pending
       }
 
-      if events == [], do: state, else: mark_persistence_pending(state)
+      if events == [] and lifecycle_events == [], do: state, else: mark_persistence_pending(state)
     else
       %{state | workflow: workflow} |> mark_persistence_pending()
     end
@@ -1997,6 +2137,14 @@ defmodule Runic.Runner.Worker do
   defp persist(%{store: {mod, st}, id: id} = state, operation) do
     state = collect_pending_events(state, state.workflow, [])
 
+    if state.store_generation != nil and state.uncommitted_events != [] do
+      persist_with_receipt(state, operation, Enum.reverse(state.uncommitted_events))
+    else
+      persist_legacy(state, operation, id, mod, st)
+    end
+  end
+
+  defp persist_legacy(state, operation, id, mod, st) do
     result =
       Telemetry.store_span(operation, %{workflow_id: id}, fn ->
         if Runic.Runner.Store.supports_stream?(mod) do
@@ -2015,20 +2163,106 @@ defmodule Runic.Runner.Worker do
     acknowledge_persistence(result, state, operation)
   end
 
+  # Later events can accumulate while an acknowledgement is outstanding.
+  # Freeze only the intent and prefix length, keeping one copy of the values.
+  defp persist_with_receipt(%{store: {mod, st}} = state, operation, ordered) do
+    {intent, count, batch, rest} =
+      case state.retry_append do
+        nil ->
+          {append_intent(state), length(ordered), ordered, []}
+
+        {intent, count} ->
+          {prefix, rest} = Enum.split(ordered, count)
+          {intent, count, prefix, rest}
+      end
+
+    result =
+      Telemetry.store_span(operation, %{workflow_id: state.id}, fn ->
+        result =
+          if state.atomic_facts and function_exported?(mod, :append_with_facts, 4) and
+               not function_exported?(mod, :save_payload, 3) do
+            mod.append_with_facts(state.id, batch, intent, st)
+          else
+            :separate
+          end
+
+        case result do
+          :separate ->
+            with {:ok, events} <- prepare_append(batch, mod, st) do
+              mod.append_once(state.id, events, intent, st)
+            end
+
+          reply ->
+            reply
+        end
+      end)
+
+    case result do
+      {:ok, cursor} ->
+        state = %{
+          state
+          | uncommitted_events: Enum.reverse(rest),
+            event_cursor: cursor,
+            retry_append: nil,
+            events_since_snapshot: state.events_since_snapshot + count
+        }
+
+        if rest == [] do
+          {:ok, maybe_snapshot(%{state | persistence: :saved})}
+        else
+          persist_with_receipt(state, operation, rest)
+        end
+
+      {:error, _} = error ->
+        acknowledge_persistence(error, %{state | retry_append: {intent, count}}, operation)
+    end
+  end
+
+  defp maybe_snapshot(
+         %{snapshot_strategy: {:after_events, n}, events_since_snapshot: count, store: {mod, st}} =
+           state
+       )
+       when is_integer(n) and n > 0 and count >= n do
+    if function_exported?(mod, :publish_snapshot, 4) and
+         Runic.Runner.Store.supports_snapshots?(mod) and
+         Runic.Runner.Store.supports_stream_options?(mod) do
+      snapshot = Runic.Runner.encode_snapshot(state.workflow)
+      position = %{cursor: state.event_cursor, generation: state.store_generation}
+
+      case mod.publish_snapshot(state.id, position, snapshot, st) do
+        :ok ->
+          %{state | events_since_snapshot: 0}
+
+        {:error, reason} ->
+          Logger.warning("Snapshot skipped after successful append: #{inspect(reason)}")
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp maybe_snapshot(state), do: state
+
   defp append_pending_events(%{uncommitted_events: []} = state, _mod, _st),
     do: {:ok, state.event_cursor}
 
   defp append_pending_events(state, mod, st) do
+    with {:ok, events} <- prepare_append(Enum.reverse(state.uncommitted_events), mod, st),
+         do: mod.append(state.id, events, st)
+  end
+
+  defp prepare_append(batch, mod, st) do
     # Keep full values in the retry batch until BOTH value writes and append succeed.
-    with :ok <- flush_pending_facts(state.uncommitted_events, mod, st) do
+    with :ok <- flush_pending_facts(batch, mod, st) do
       events =
         if function_exported?(mod, :save_fact, 3) do
-          strip_fact_values(state.uncommitted_events)
+          Runic.Runner.Store.FactBatch.strip_values(batch)
         else
-          state.uncommitted_events
+          batch
         end
 
-      mod.append(state.id, events, st)
+      {:ok, events}
     end
   end
 

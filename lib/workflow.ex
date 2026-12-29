@@ -1582,6 +1582,7 @@ defmodule Runic.Workflow do
         output_ports: declared_ports(component, :outputs),
         workflow_definition: workflow_definition,
         hash: Map.get(component, :hash),
+        node_ids: producer_ids(component),
         # Backward compatibility: also set source/bindings for old deserialization
         source: if(workflow_definition, do: nil, else: Component.source(component)),
         bindings: if(closure, do: closure.bindings, else: Map.get(component, :bindings, %{}))
@@ -1955,30 +1956,31 @@ defmodule Runic.Workflow do
       rebuilt = Workflow.apply_events(Workflow.new(), events1 ++ events2)
   """
   def apply_events(%__MODULE__{} = wrk, events) when is_list(events) do
-    events
-    |> normalize_legacy_component_groups()
-    |> Enum.reduce(wrk, fn event, acc ->
-      apply_event(acc, event)
-    end)
+    fold_events(events, wrk, &apply_event/2)
   end
 
-  defp normalize_legacy_component_groups(events) do
-    events
-    |> Enum.reduce([], fn event, reversed ->
-      case reversed do
-        [%ComponentAdded{} = previous | rest] ->
+  # Only adjacent legacy additions need lookahead. Carry a single pending
+  # component across journal pages and apply runtime events immediately.
+  defp fold_events(events, initial, apply_one) do
+    {workflow, pending} =
+      Enum.reduce(events, {initial, nil}, fn
+        %ComponentAdded{} = event, {workflow, nil} ->
+          {workflow, event}
+
+        %ComponentAdded{} = event, {workflow, previous} ->
           if legacy_group_member?(previous, event) do
-            grouped_to = Enum.uniq(List.wrap(previous.to) ++ List.wrap(event.to))
-            [%ComponentAdded{previous | to: grouped_to} | rest]
+            parents = Enum.uniq(List.wrap(previous.to) ++ List.wrap(event.to))
+            {workflow, %{previous | to: parents}}
           else
-            [event | reversed]
+            {apply_one.(workflow, previous), event}
           end
 
-        _ ->
-          [event | reversed]
-      end
-    end)
-    |> Enum.reverse()
+        event, {workflow, pending} ->
+          workflow = if pending, do: apply_one.(workflow, pending), else: workflow
+          {apply_one.(workflow, event), nil}
+      end)
+
+    if pending, do: apply_one.(workflow, pending), else: workflow
   end
 
   defp legacy_group_member?(%ComponentAdded{} = previous, %ComponentAdded{} = event) do
@@ -1988,8 +1990,6 @@ defmodule Runic.Workflow do
       component_event_identity(previous) == component_event_identity(event) and
       event.to not in List.wrap(previous.to)
   end
-
-  defp legacy_group_member?(_previous, _event), do: false
 
   defp component_event_identity(%ComponentAdded{hash: hash}) when not is_nil(hash),
     do: {:hash, hash}
@@ -2039,6 +2039,7 @@ defmodule Runic.Workflow do
       component
       |> Map.put(:name, event.name)
       |> restore_declared_ports(event)
+      |> restore_producer_ids(Map.get(event, :node_ids))
 
     # Restore original hash if stored — ensures hash stability across rebuilds
     if event.hash do
@@ -2046,6 +2047,46 @@ defmodule Runic.Workflow do
     else
       component
     end
+  end
+
+  # Runtime events refer to the internal producer, not the public component.
+  # Do not infer an ordering for branched pipelines from graph enumeration.
+  defp producer_ids(%Runic.Workflow.Reduce{fan_in: node}), do: %{fan_in: node.hash}
+
+  defp producer_ids(%Runic.Workflow.Map{pipeline: %{graph: graph}}) do
+    case single_mapper(graph) do
+      {fan, step} -> %{fan_out: fan.hash, step: step.hash, name: step.name}
+      nil -> nil
+    end
+  end
+
+  defp producer_ids(_), do: nil
+
+  defp single_mapper(graph) do
+    with 3 <- map_size(graph.vertices),
+         [%Runic.Workflow.FanOut{} = fan] <- Multigraph.out_neighbors(graph, root()),
+         [%Step{} = step] <- Multigraph.out_neighbors(graph, fan) do
+      {fan, step}
+    else
+      _ -> nil
+    end
+  end
+
+  defp restore_producer_ids(component, nil), do: component
+
+  defp restore_producer_ids(%Runic.Workflow.Reduce{} = reduce, %{fan_in: hash}) do
+    %{reduce | fan_in: %{reduce.fan_in | hash: hash}}
+  end
+
+  defp restore_producer_ids(%Runic.Workflow.Map{pipeline: pipeline} = map, ids) do
+    {fan, step} = single_mapper(pipeline.graph)
+
+    graph =
+      pipeline.graph
+      |> Multigraph.replace_vertex(fan, %{fan | hash: ids.fan_out})
+      |> Multigraph.replace_vertex(step, %{step | hash: ids.step, name: ids.name})
+
+    %{map | pipeline: %{pipeline | graph: graph}}
   end
 
   defp restore_declared_ports(component, event) do
@@ -2119,9 +2160,7 @@ defmodule Runic.Workflow do
       # => [10]
   """
   def from_log(events) do
-    events
-    |> normalize_legacy_component_groups()
-    |> Enum.reduce(new(), &apply_log_event(&2, &1))
+    fold_events(events, new(), &apply_log_event/2)
   end
 
   defp apply_log_event(wrk, %ComponentAdded{} = event) do
@@ -2178,7 +2217,9 @@ defmodule Runic.Workflow do
   Rebuilds a workflow from a mixed stream of build and runtime events.
 
   Applies construction, lifecycle, and runtime events in their recorded order.
-  Construction must precede the activations that use it.
+  Construction must precede the activations that use it. Replay consumes
+  the enumerable once, keeping at most one pending construction group.
+  The resulting workflow still retains its graph and history.
 
   When a `base_workflow` is provided, applies the complete event tail to that
   graph. This preserves structure and accepted progress from the snapshot.
@@ -2190,7 +2231,7 @@ defmodule Runic.Workflow do
 
       # Full rebuild from event stream
       {:ok, event_stream} = store.stream(workflow_id, store_state)
-      workflow = Workflow.from_events(Enum.to_list(event_stream))
+      workflow = Workflow.from_events(event_stream)
 
       # Replay on an existing workflow structure
       workflow = Workflow.from_events(runtime_events, base_workflow)
@@ -2222,10 +2263,7 @@ defmodule Runic.Workflow do
   defp do_from_events(events, base_workflow, opts) do
     fact_mode = Keyword.get(opts, :fact_mode, :full)
 
-    events
-    |> Enum.to_list()
-    |> normalize_legacy_component_groups()
-    |> Enum.reduce(base_workflow || new(), fn event, workflow ->
+    fold_events(events, base_workflow || new(), fn workflow, event ->
       case event do
         %{__struct__: module}
         when module in [
@@ -4936,13 +4974,22 @@ defmodule Runic.Workflow do
           |> dispatch_map_entries()
           |> Stream.filter(fn {owner, _keys} -> fact_owner?(graph, owner) == from_facts? end)
           |> Stream.flat_map(fn {_owner, keys} ->
-            Stream.map(keys, fn {from, to} ->
+            Stream.map(dispatch_keys(keys), fn {from, to} ->
               %{fact_hash: from, node_hash: to, activation_kind: label}
             end)
           end)
       end
     end)
   end
+
+  # Enumerable.MapSet can build a list before delivering its first item.
+  # Walk the map-backed representation lazily, retaining the Enumerable
+  # fallback for other set layouts and old snapshots.
+  defp dispatch_keys(%{__struct__: MapSet, map: entries}) when is_map(entries) do
+    Stream.map(dispatch_map_entries(entries), &elem(&1, 0))
+  end
+
+  defp dispatch_keys(keys), do: keys
 
   defp fact_owner?(graph, owner) do
     vertex = Map.get(graph.vertices, owner)
@@ -5009,17 +5056,27 @@ defmodule Runic.Workflow do
   end
 
   @doc false
-  def prepare_one(workflow) do
+  def prepare_one(workflow), do: prepare_slots(workflow, 1, MapSet.new())
+
+  # Unlike the public prefix API, skip/defer transitions do not fill slots.
+  # A Worker must keep scanning until it can dispatch or exhausts this frontier.
+  @doc false
+  def prepare_slots(workflow, 0, _active), do: {workflow, []}
+
+  def prepare_slots(workflow, slots, active) when is_integer(slots) and slots > 0 do
     workflow = Runic.Workflow.Batch.validate!(workflow)
 
     workflow
     |> activation_descriptors()
-    |> Enum.reduce_while({workflow, []}, fn descriptor, acc ->
-      case prepare_descriptor(descriptor, acc, :arrival) do
-        {_, []} = next -> {:cont, next}
-        ready -> {:halt, ready}
+    |> Stream.reject(&MapSet.member?(active, {&1.node_hash, &1.fact_hash}))
+    |> Enum.reduce_while({workflow, [], slots}, fn descriptor, {wrk, ready, left} ->
+      case prepare_descriptor(descriptor, {wrk, []}, :arrival) do
+        {next, []} -> {:cont, {next, ready, left}}
+        {next, [r]} when left == 1 -> {:halt, {next, [r | ready], 0}}
+        {next, [r]} -> {:cont, {next, [r | ready], left - 1}}
       end
     end)
+    |> then(fn {wrk, ready, _} -> {wrk, Enum.reverse(ready)} end)
   end
 
   defp prepare_descriptor(descriptor, {wrk, runnables}, mode \\ :snapshot) do
@@ -5438,9 +5495,15 @@ defmodule Runic.Workflow do
     |> MapSet.size()
   end
 
-  # Only Call-containing joins acquire this input-root contract. Existing native
-  # joins without a Call ancestor retain their prior producer-only selection.
   @doc false
+  # Parallel branches inside a map consume the same emitted item. Arrivals
+  # from another item may be interleaved, even in a single reaction.
+  def join_input_filter(_, %Join{same_input: true}, %Fact{ancestry: {_, item}}) do
+    &match?(%{v1: %Fact{ancestry: {_, ^item}}}, &1)
+  end
+
+  # Outside a flat map, only Call-containing joins acquire the input-root
+  # contract. Other native joins retain producer-only selection.
   def join_input_filter(workflow, join, fact) do
     if calls?(workflow) and
          call_flow_ancestor?(workflow.graph, [join], :sets.new(version: 2)) do

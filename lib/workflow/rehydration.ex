@@ -21,6 +21,11 @@ defmodule Runic.Workflow.Rehydration do
   4. **Pending join inputs** — Facts on `:joined` edges waiting for join
      completion.
 
+  5. **Current accumulator states** — The next reduction reads these even
+     after a downstream step consumed them.
+
+  6. **Pending reductions** — Previously consumed arrivals needed to finish a fan-in.
+
   ## Usage
 
       alias Runic.Workflow.Rehydration
@@ -38,6 +43,42 @@ defmodule Runic.Workflow.Rehydration do
   alias Runic.Workflow
   alias Runic.Workflow.{Fact, FactRef, Facts, FactResolver}
 
+  @doc """
+  Restore sharing of vertex IDs across a recovered graph's adjacency and
+  edge indexes. Serialization and process copies can flatten shared terms.
+  Run this inside the final owning process. No facts, values or edges are
+  dropped. The temporary lookup table is local to this call.
+  """
+  @spec share_vertex_ids(Workflow.t()) :: Workflow.t()
+  def share_vertex_ids(%Workflow{graph: graph} = workflow) do
+    ids = Map.new(graph.vertices, fn {id, _} -> {id, id} end)
+    vertex = fn id -> Map.get(ids, id, id) end
+    edge = fn {a, b} -> {vertex.(a), vertex.(b)} end
+
+    graph = %{
+      graph
+      | in_edges: share_index(graph.in_edges, vertex, vertex),
+        out_edges: share_index(graph.out_edges, vertex, vertex),
+        edges: share_keys(graph.edges, edge),
+        edge_properties: share_keys(graph.edge_properties, edge),
+        edge_index:
+          Map.new(graph.edge_index, fn {label, index} ->
+            {label, share_index(index, vertex, edge)}
+          end),
+        vertex_labels: share_keys(graph.vertex_labels, vertex)
+    }
+
+    %{workflow | graph: graph}
+  end
+
+  defp share_index(index, vertex, member) do
+    Map.new(index, fn {key, set} -> {vertex.(key), MapSet.new(set, member)} end)
+  end
+
+  defp share_keys(map, transform) do
+    Map.new(map, fn {key, value} -> {transform.(key), value} end)
+  end
+
   @type classification :: %{hot: MapSet.t(), cold: MapSet.t()}
 
   @doc """
@@ -50,29 +91,69 @@ defmodule Runic.Workflow.Rehydration do
   """
   @spec classify(Workflow.t(), keyword()) :: classification()
   def classify(%Workflow{graph: graph} = workflow, _opts \\ []) do
-    # Single O(|V|) scan: collect all fact hashes and parent fact hashes simultaneously
-    {all_fact_hashes, parent_hashes} = scan_facts(graph)
+    {all, parents} = scan_facts(graph)
+    hot = hot_hashes(workflow, required_hashes(workflow), all, parents)
+    %{hot: hot, cold: MapSet.difference(all, hot)}
+  end
 
-    # Category 1: Facts on :runnable/:matchable edges — O(|activation edges|) via index
-    pending = pending_runnable_input_hashes(graph)
+  @doc false
+  def hot_hashes(%Workflow{graph: graph} = workflow, required) do
+    {all, parents} = scan_facts(graph)
+    hot_hashes(workflow, required, all, parents)
+  end
 
-    # Category 2: Frontier — facts not referenced as parent by any other fact
-    frontier = MapSet.difference(all_fact_hashes, parent_hashes)
+  defp hot_hashes(workflow, required, all, parents) do
+    required
+    |> MapSet.union(MapSet.difference(all, parents))
+    |> MapSet.union(meta_ref_target_hashes(workflow))
+  end
 
-    # Category 3: Facts produced by meta-ref target nodes (kind-aware)
-    meta_targets = meta_ref_target_hashes(workflow)
+  # Preparation and finalization can read these vertices directly, before
+  # the Worker has an opportunity to resolve a runnable's own input.
+  @doc false
+  def required_hashes(%Workflow{graph: graph} = workflow, mode \\ :hybrid) do
+    workflow
+    |> Workflow.activation_descriptors()
+    |> Enum.reduce(current_state_hashes(workflow), fn activation, ids ->
+      # Ordinary Steps accept references during preparation. The Worker
+      # resolves them on dispatch, including before custom order functions.
+      if mode == :lazy and is_struct(graph.vertices[activation.node_hash], Workflow.Step),
+        do: ids,
+        else: MapSet.put(ids, activation.fact_hash)
+    end)
+    |> MapSet.union(pending_join_input_hashes(graph))
+    |> include_pending_reductions(workflow)
+  end
 
-    # Category 4: Facts on :joined edges (pending join inputs)
-    join_inputs = pending_join_input_hashes(graph)
+  # FanIn consumes activations as they arrive. Its coordinator later reads
+  # the leaf values by origin. Completion deletes that leaf's seen map.
+  defp include_pending_reductions(required, %{graph: graph, mapped: mapped}) do
+    leaves =
+      for %{v2: collector} <- Multigraph.edges(graph, by: :fan_in),
+          %{v1: leaf} <- Multigraph.in_edges(graph, collector, by: :flow),
+          into: MapSet.new(),
+          do: leaf.hash
 
-    hot =
-      pending
-      |> MapSet.union(frontier)
-      |> MapSet.union(meta_targets)
-      |> MapSet.union(join_inputs)
+    if MapSet.size(leaves) == 0 do
+      required
+    else
+      for {{_source, step}, seen} when is_map(seen) <- mapped,
+          MapSet.member?(leaves, step),
+          {_, id} <- seen,
+          into: required,
+          do: id
+    end
+  end
 
-    cold = MapSet.difference(all_fact_hashes, hot)
-    %{hot: hot, cold: cold}
+  # Include internal accumulators (for example a state machine's reducer).
+  # The state edge index also covers snapshots predating the latest-state map.
+  @doc false
+  def current_state_hashes(%Workflow{graph: graph} = workflow) do
+    for {id, _} <- Map.get(graph.edge_index, :state_produced, %{}),
+        %Workflow.Accumulator{} = acc <- [Map.get(graph.vertices, id)],
+        %{hash: hash} <- [Workflow.latest_state_fact(workflow, acc)],
+        into: MapSet.new(),
+        do: hash
   end
 
   @doc """
@@ -128,8 +209,7 @@ defmodule Runic.Workflow.Rehydration do
           {Workflow.t(), FactResolver.t()}
   def rehydrate_fused(%Workflow{graph: graph} = workflow, store, _opts \\ []) do
     # Pre-compute edge-based hot sets (bounded by active edges, not total facts)
-    pending = pending_runnable_input_hashes(graph)
-    join_inputs = pending_join_input_hashes(graph)
+    pending = required_hashes(workflow)
     meta_targets = meta_ref_target_hashes(workflow)
 
     # Pass 1: collect parent hashes from ancestry tuples
@@ -147,8 +227,7 @@ defmodule Runic.Workflow.Rehydration do
           is_hot =
             MapSet.member?(pending, hash) or
               not MapSet.member?(parent_hashes, hash) or
-              MapSet.member?(meta_targets, hash) or
-              MapSet.member?(join_inputs, hash)
+              MapSet.member?(meta_targets, hash)
 
           if is_hot, do: verts, else: Map.put(verts, hash, Facts.to_ref(fact))
 
@@ -169,10 +248,11 @@ defmodule Runic.Workflow.Rehydration do
   @spec resolve_hot(Workflow.t(), MapSet.t(), FactResolver.t()) ::
           {Workflow.t(), FactResolver.t()}
   def resolve_hot(%Workflow{graph: graph} = workflow, hot_hashes, resolver) do
-    resolver = FactResolver.preload(resolver, MapSet.to_list(hot_hashes))
+    refs = for hash <- hot_hashes, is_struct(graph.vertices[hash], FactRef), do: hash
+    resolver = FactResolver.preload(resolver, refs)
 
     vertices =
-      Enum.reduce(hot_hashes, graph.vertices, fn hash, vertices ->
+      Enum.reduce(refs, graph.vertices, fn hash, vertices ->
         case Map.get(vertices, hash) do
           %FactRef{} = ref ->
             case FactResolver.resolve(ref, resolver) do
@@ -250,20 +330,6 @@ defmodule Runic.Workflow.Rehydration do
           {all, parents}
       end
     end)
-  end
-
-  # ---------------------------------------------------------------------------
-  # Category 1 — Pending runnable inputs
-  # ---------------------------------------------------------------------------
-
-  # Facts on :runnable or :matchable activation edges.
-  # Leverages the multigraph edge adjacency index for O(|activation edges|).
-  defp pending_runnable_input_hashes(graph) do
-    for %Multigraph.Edge{v1: fact} <- Multigraph.edges(graph, by: [:runnable, :matchable]),
-        is_struct(fact, Fact) or is_struct(fact, FactRef),
-        into: MapSet.new() do
-      Facts.hash(fact)
-    end
   end
 
   # ---------------------------------------------------------------------------

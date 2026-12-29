@@ -324,7 +324,8 @@ defimpl Runic.Component, for: Runic.Workflow.Map do
             |> Workflow.register_component(step)
             |> Workflow.draw_connection(step, step, :component_of, properties: %{kind: :step})
 
-          if is_leaf?(wrk.graph, step) do
+          # Edge enumeration may visit a parent before its outgoing edges.
+          if is_leaf?(pipeline_workflow.graph, step) do
             Workflow.draw_connection(wrk, map, step, :component_of, properties: %{kind: :leaf})
           else
             wrk
@@ -361,8 +362,9 @@ defimpl Runic.Component, for: Runic.Workflow.Map do
           | mapped_paths:
               MapSet.union(workflow.mapped.mapped_paths, map.pipeline.mapped.mapped_paths)
         },
-        components: Map.merge(wrk.components, map.pipeline.components),
-        build_log: wrk.build_log ++ map.pipeline.build_log
+        # The map closure reconstructs its entire pipeline. Its private build
+        # events can refer to internal parents absent from the outer graph.
+        components: Map.merge(wrk.components, map.pipeline.components)
     }
   end
 
@@ -646,6 +648,8 @@ defimpl Runic.Component, for: Runic.Workflow.Step do
     |> Workflow.draw_connection(step, step, :component_of, properties: %{kind: :step})
     |> Workflow.register_component(step)
   end
+
+  def connect(step, %Reduce{fan_in: fan_in}, workflow), do: connect(step, fan_in, workflow)
 
   def connect(step, %Runic.Workflow.Rule{} = rule, workflow) do
     reaction = Map.get(workflow.graph.vertices, rule.reaction_hash)

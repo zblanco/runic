@@ -82,13 +82,13 @@ defmodule Runic.Runner do
           {Registry,
            keys: :unique,
            name: Module.concat(name, Registry),
-           meta: [partitioned_task_supervisor: match?({:partition, _}, task_supervisor_opts)]},
+           meta: [
+             partitioned_task_supervisor: match?({:partition, _}, task_supervisor_opts),
+             store_config: {store_module, store_opts}
+           ]},
           build_task_supervisor_child(name, task_supervisor_opts),
           {DynamicSupervisor, name: Module.concat(name, WorkerSupervisor), strategy: :one_for_one}
         ]
-
-    :persistent_term.put({__MODULE__, name, :store_module}, store_module)
-    :persistent_term.put({__MODULE__, name, :store_opts}, store_opts)
 
     Supervisor.init(children, strategy: :rest_for_one)
   end
@@ -118,8 +118,18 @@ defmodule Runic.Runner do
   - `:prepare_one` - In manual mode, prepare only the next ready activation.
     Order is unspecified. A Join records the arrival without a speculative
     join context. The coordinator checks completion after each arrival.
-    Defaults to false. Automatic dispatch, custom schedulers, explicit ordering
-    and runnable transforms keep full candidate preparation.
+    Defaults to false.
+  - `:atomic_facts` - Try combined publication for a bounded receipt batch
+    on supporting Stores. Larger batches keep the normal fact-first path.
+    Defaults to false. Set again on resume.
+  - `:prepare_slots` - In automatic mode with the default scheduler, prepare
+    ready activations only up to available concurrency. Skip in-flight
+    occurrences and finalize Joins on the coordinator as with `:prepare_one`.
+    Defaults to false. Use for wide frontiers with asynchronous execution.
+    Both options require unspecified order and no runnable transform. Custom
+    schedulers, explicit ordering and transforms keep the full frontier.
+    These options do not bound fan-out emission, retained facts or task memory.
+    Supply them again on resume.
   - `:owner` - `:background` (default) lets the workflow outlive its caller.
     A local PID selects owned execution: owner death cancels the Worker and
     its native work without persistence. Owned Workers are not restarted
@@ -430,6 +440,40 @@ defmodule Runic.Runner do
   end
 
   @doc """
+  Compute a small result inside the Worker, avoiding a copy of the workflow
+  in the calling process. Only use trusted, short, pure functions. They run
+  synchronously on the Worker and must never call it or perform I/O.
+  A timeout stops waiting for a reply and does not cancel the projection.
+  """
+  @spec project(Supervisor.supervisor(), term(), (Workflow.t() -> result), timeout()) ::
+          {:ok, result} | {:error, :not_found | :projection_failed}
+        when result: term()
+  def project(runner, workflow_id, projection, timeout \\ 5_000)
+      when is_function(projection, 1) do
+    case lookup(runner, workflow_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, {:project, projection}, timeout)
+    end
+  end
+
+  @doc """
+  Like `project/4`, returning the saved Store position alongside the result.
+  Uses the same idle, fully persisted Worker check as the outbox. Requires a
+  receipt-capable Store. The position is an observation, not a lock. Use it
+  as a precondition on any subsequent write.
+  """
+  @spec project_saved(Supervisor.supervisor(), term(), (Workflow.t() -> result), timeout()) ::
+          {:ok, Runic.Runner.Store.Append.position(), result} | {:error, term()}
+        when result: term()
+  def project_saved(runner, workflow_id, projection, timeout \\ 5_000)
+      when is_function(projection, 1) do
+    case lookup(runner, workflow_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.call(pid, {:project_saved, projection}, timeout)
+    end
+  end
+
+  @doc """
   Returns the full workflow struct from a running workflow.
   """
   def get_workflow(runner, workflow_id) do
@@ -645,13 +689,23 @@ defmodule Runic.Runner do
   ## Options
 
     - `:rehydration` — Controls how fact values are loaded during recovery.
-      - `:full` (default) — All fact values are loaded into memory.
+      - `:full` (default) — Resolve references in both the snapshot and the
+        event stream. Missing or invalid fact values return
+        `{:error, :unresolved_fact}` before Worker startup.
       - `:hybrid` — Uses lean replay to create `FactRef` vertices, classifies
         hot/cold facts, then resolves only hot values from the fact store.
         Requires a store that implements `save_fact/3` and `load_fact/2`.
-      - `:lazy` — All facts stay as `FactRef` structs, resolved on demand
-        during dispatch. Maximum memory savings, but requires resolution
-        before any fact value can be used.
+      - `:lazy` — Resolve current accumulator states, non-Step activation inputs
+        and outstanding join and reduction arrivals before Worker startup.
+        Ordinary Step inputs can stay cold until dispatch. Both lazy and hybrid
+        recovery reject missing or invalid required values.
+    - `:share_vertex_ids` — Rebuild graph indexes in the resumed Worker to
+      share repeated vertex IDs. Defaults to false. Trades extra resume work
+      and temporary allocation for lower retained graph memory.
+    - `:share_on_resume` — Optional pure unary function for restoring term
+      sharing inside the Worker after process copying and vertex ID sharing.
+      Its result must be exactly equal (`===`) to its input. A changed
+      workflow fails startup before dispatch. Never persisted.
     - `:run_context` — Runtime-only component context. It is applied before
       pending work is recovered and is not loaded from persisted state.
     - `:scheduler_policies` — Runtime policy overrides. They are applied before
@@ -662,6 +716,13 @@ defmodule Runic.Runner do
     {store_mod, store_state} = get_store(runner)
     store_state = Runic.Runner.Store.for_workflow(store_mod, workflow_id, store_state)
 
+    with {:ok, position} <- Runic.Runner.Store.position(store_mod, workflow_id, store_state) do
+      opts = Keyword.put(opts, :resume_position, position)
+      resume_at_position(runner, workflow_id, store_mod, store_state, opts)
+    end
+  end
+
+  defp resume_at_position(runner, workflow_id, store_mod, store_state, opts) do
     if Runic.Runner.Store.supports_stream?(store_mod) do
       rehydration = Keyword.get(opts, :rehydration, :full)
       store = {store_mod, store_state}
@@ -724,8 +785,7 @@ defmodule Runic.Runner do
        ) do
     case store_mod.stream(workflow_id, store_state, after_cursor: cursor) do
       {:ok, event_stream} ->
-        events = Enum.to_list(event_stream)
-        resume_from_events(events, rehydration, store, base_workflow)
+        resume_from_events(event_stream, rehydration, store, base_workflow)
 
       {:error, :not_found} ->
         resume_from_events([], rehydration, store, base_workflow)
@@ -738,8 +798,7 @@ defmodule Runic.Runner do
   defp resume_from_full_stream(workflow_id, rehydration, {store_mod, store_state} = store) do
     case store_mod.stream(workflow_id, store_state) do
       {:ok, event_stream} ->
-        events = Enum.to_list(event_stream)
-        resume_from_events(events, rehydration, store)
+        resume_from_events(event_stream, rehydration, store)
 
       {:error, _} = error ->
         error
@@ -761,51 +820,32 @@ defmodule Runic.Runner do
   end
 
   defp do_resume_from_events(events, :full, store, base_workflow) do
-    # Check if any FactProduced events have been stripped of values
-    has_stripped =
-      Enum.any?(events, fn
-        %Runic.Workflow.Events.FactProduced{value: nil} -> true
-        _ -> false
-      end)
+    workflow = Workflow.from_events(events, base_workflow, fact_mode: :ref)
 
-    if has_stripped do
-      # Lean replay + resolve all facts to restore full in-memory state
-      workflow = Workflow.from_events(events, base_workflow, fact_mode: :ref)
-
-      all_ref_hashes =
-        for {hash, %Workflow.FactRef{}} <- workflow.graph.vertices,
-            into: MapSet.new(),
-            do: hash
-
-      resolver = Workflow.FactResolver.new(store)
-
-      {workflow, _resolver} =
-        Workflow.Rehydration.resolve_hot(workflow, all_ref_hashes, resolver)
-
-      {workflow, nil}
-    else
-      {Workflow.from_events(events, base_workflow), nil}
-    end
+    with {:ok, hydrated} <- Workflow.FactResolver.resolve_all(workflow, store),
+         do: {hydrated, nil}
   end
 
-  defp do_resume_from_events(events, :hybrid, store, base_workflow) do
+  defp do_resume_from_events(events, mode, store, base_workflow) when mode in [:hybrid, :lazy] do
     workflow = Workflow.from_events(events, base_workflow, fact_mode: :ref)
 
     if Runic.Workflow.Batch.present?(workflow) do
-      {:error, {:unsupported_batch_rehydration, :hybrid}}
+      {:error, {:unsupported_batch_rehydration, mode}}
     else
-      %{hot: hot} = Workflow.Rehydration.classify(workflow)
-      resolver = Workflow.FactResolver.new(store)
-      Workflow.Rehydration.resolve_hot(workflow, hot, resolver)
+      required = Workflow.Rehydration.required_hashes(workflow, mode)
+
+      hot =
+        if mode == :hybrid,
+          do: Workflow.Rehydration.hot_hashes(workflow, required),
+          else: required
+
+      {restored, resolver} =
+        Workflow.Rehydration.resolve_hot(workflow, hot, Workflow.FactResolver.new(store))
+
+      if Enum.all?(required, &is_struct(restored.graph.vertices[&1], Workflow.Fact)),
+        do: {restored, resolver},
+        else: {:error, :unresolved_fact}
     end
-  end
-
-  defp do_resume_from_events(events, :lazy, store, base_workflow) do
-    workflow = Workflow.from_events(events, base_workflow, fact_mode: :ref)
-
-    if Runic.Workflow.Batch.present?(workflow),
-      do: {:error, {:unsupported_batch_rehydration, :lazy}},
-      else: {workflow, Workflow.FactResolver.new(store)}
   end
 
   defp resume_from_log(runner, workflow_id, store_mod, store_state, opts) do
@@ -833,19 +873,24 @@ defmodule Runic.Runner do
   @doc """
   Returns the `{store_module, store_state}` tuple for this runner.
 
-  The store state is initialized lazily on first access and cached in persistent_term.
+  The store state is initialized lazily and cached for the lifetime of this
+  runner's Registry. A replacement runner can safely reuse the same name.
   """
   def get_store(runner) do
-    case :persistent_term.get({__MODULE__, runner, :store}, nil) do
-      nil ->
-        store_module = :persistent_term.get({__MODULE__, runner, :store_module})
-        store_opts = :persistent_term.get({__MODULE__, runner, :store_opts})
-        {:ok, store_state} = store_module.init_store(store_opts)
-        :persistent_term.put({__MODULE__, runner, :store}, {store_module, store_state})
-        {store_module, store_state}
+    registry = Module.concat(runner, Registry)
+    # A slow initializer from a stopped registry must not populate its replacement's cache.
+    key = {__MODULE__, :store, Process.whereis(registry)}
 
-      result ->
-        result
+    case Registry.meta(registry, key) do
+      {:ok, store} ->
+        store
+
+      :error ->
+        {:ok, {module, opts}} = Registry.meta(registry, :store_config)
+        {:ok, state} = module.init_store(opts)
+        store = {module, state}
+        :ok = Registry.put_meta(registry, key, store)
+        store
     end
   end
 end
