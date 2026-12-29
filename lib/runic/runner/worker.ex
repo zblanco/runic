@@ -23,6 +23,12 @@ defmodule Runic.Runner.Worker do
   keeps its internal execution semantics; descendants inside that unit do not
   wait for sibling units.
 
+  With `runnable_order: {:by_input, fun}`, the key receives the node and
+  input fact. The Worker breaks ties by activation identity. This form lets
+  `prepare_slots: true` order siblings before preparing their contexts.
+  Keys must be pure and independent of completion order. See
+  `Runic.Runner.start_workflow/4` for eligibility and fallbacks.
+
   Sort keys run in the Worker before transform hooks and scheduler grouping.
   A key exception terminates that Worker. The callback is runtime configuration;
   supply it again on resume.
@@ -108,6 +114,7 @@ defmodule Runic.Runner.Worker do
     :scheduler_opts,
     :scheduler_state,
     :runnable_order,
+    :ordered_queue,
     prepare_one: false,
     prepare_slots: false,
     dispatch_mode: :automatic,
@@ -252,15 +259,20 @@ defmodule Runic.Runner.Worker do
     mode = dispatch_mode(opts)
     order = Keyword.get(opts, :runnable_order)
 
-    # Ordering, transforms and custom schedulers can require all candidates.
-    prefix_allowed =
-      scheduler == Runic.Runner.Scheduler.Default and is_nil(order) and
-        is_nil(Map.get(hooks, :transform_runnables))
+    if match?({:by_input, key} when not is_function(key, 2), order) do
+      raise ArgumentError, ":by_input expects a two-argument function of node and input fact"
+    end
 
-    prepare_one = prefix_allowed and mode == :manual and Keyword.get(opts, :prepare_one) == true
+    prefix_allowed =
+      scheduler == Runic.Runner.Scheduler.Default and is_nil(Map.get(hooks, :transform_runnables))
+
+    prepare_one =
+      prefix_allowed and is_nil(order) and mode == :manual and
+        Keyword.get(opts, :prepare_one) == true
 
     prepare_slots =
-      prefix_allowed and mode == :automatic and Keyword.get(opts, :prepare_slots) == true
+      prefix_allowed and mode == :automatic and Keyword.get(opts, :prepare_slots) == true and
+        (is_nil(order) or match?({:by_input, _}, order))
 
     {:ok, task_scope} =
       Runic.TaskScope.start(
@@ -603,7 +615,7 @@ defmodule Runic.Runner.Worker do
     status = if state.admission_causes == [], do: :running, else: state.status
 
     state =
-      %{state | workflow: workflow, status: status}
+      %{state | workflow: workflow, status: status, ordered_queue: nil}
       |> mark_persistence_pending()
       |> record_planning_failure(failed)
 
@@ -1107,7 +1119,7 @@ defmodule Runic.Runner.Worker do
 
   defp stop_admission(state, kind, unit, reason) do
     cause = %{kind: kind, unit: unit, reason: reason}
-    %{state | admission_causes: [cause | state.admission_causes]}
+    %{state | admission_causes: [cause | state.admission_causes], ordered_queue: nil}
   end
 
   defp record_failure(state, %Runnable{status: :failed} = runnable) do
@@ -1147,6 +1159,9 @@ defmodule Runic.Runner.Worker do
         :ok
     end
 
+    # A policy skip can suppress pending work. Only normal completions
+    # preserve the remaining sibling queue.
+    state = if executed.status == :completed, do: state, else: %{state | ordered_queue: nil}
     workflow = Workflow.apply_runnable(state.workflow, executed)
 
     workflow =
@@ -1180,7 +1195,7 @@ defmodule Runic.Runner.Worker do
   defp prepare_candidates(%{prepare_one: true, workflow: workflow}, 1),
     do: Workflow.prepare_one(workflow)
 
-  defp prepare_candidates(%{prepare_slots: true} = state, :all) do
+  defp prepare_candidates(%{prepare_slots: true, runnable_order: nil} = state, :all) do
     # The same node can have many distinct in-flight map occurrences.
     active =
       MapSet.new(state.dispatched_units, fn {_ref, {:runnable, r}} ->
@@ -1193,7 +1208,16 @@ defmodule Runic.Runner.Worker do
 
   defp prepare_candidates(state, _limit), do: Workflow.prepare_for_dispatch(state.workflow)
 
-  defp do_dispatch_runnables(%__MODULE__{} = state, limit) do
+  defp dispatch_candidates(%{prepare_slots: true, runnable_order: {:by_input, key}} = state, :all) do
+    case Runic.Runner.OrderedSlots.prepare(state, key) do
+      :eager -> scheduler_candidates(%{state | ordered_queue: nil}, :all)
+      prepared -> prepared
+    end
+  end
+
+  defp dispatch_candidates(state, limit), do: scheduler_candidates(state, limit)
+
+  defp scheduler_candidates(state, limit) do
     {workflow, runnables} = prepare_candidates(state, limit)
     state = %{state | workflow: workflow}
 
@@ -1224,15 +1248,22 @@ defmodule Runic.Runner.Worker do
         :stable ->
           stable_candidates(candidates, state.dispatched_units)
 
+        {:by_input, key} ->
+          order_candidates(candidates, state, &key.(&1.node, &1.input_fact))
+
         order when is_function(order, 1) ->
-          candidates
-          |> stable_candidates(state.dispatched_units)
-          |> Enum.map(&maybe_resolve_input_fact(&1, state.resolver))
-          |> Enum.sort_by(order)
+          order_candidates(candidates, state, order)
 
         _unspecified ->
           candidates
       end
+
+    {state, candidates}
+  end
+
+  defp do_dispatch_runnables(%__MODULE__{} = state, limit) do
+    {state, candidates} = dispatch_candidates(state, limit)
+    workflow = state.workflow
 
     # Apply transform_runnables hook
     candidates = apply_transform_hook(state.hooks, candidates, workflow)
@@ -1252,6 +1283,13 @@ defmodule Runic.Runner.Worker do
     else
       next
     end
+  end
+
+  defp order_candidates(candidates, state, order) do
+    candidates
+    |> stable_candidates(state.dispatched_units)
+    |> Enum.map(&maybe_resolve_input_fact(&1, state.resolver))
+    |> Enum.sort_by(order)
   end
 
   defp stable_candidates([], _active), do: []

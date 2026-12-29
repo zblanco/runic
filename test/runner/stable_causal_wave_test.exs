@@ -3,7 +3,7 @@ defmodule Runic.Runner.StableCausalWaveTest do
   require Runic
   alias Runic.{Runner, Workflow}
 
-  for default <- [:inline, Runic.Runner.Executor.Task], order <- [:stable, :custom] do
+  for default <- [:inline, Runic.Runner.Executor.Task], order <- [:stable, :custom, :by_input] do
     test "#{order} wave waits for mixed executors with default #{default}" do
       owner = self()
 
@@ -41,7 +41,8 @@ defmodule Runic.Runner.StableCausalWaveTest do
 
       {:ok, _} =
         Runner.start_workflow(runner, :mixed, workflow,
-          runnable_order: if(unquote(order) == :custom, do: & &1.node.name, else: :stable),
+          runnable_order: order_key(unquote(order)),
+          prepare_slots: unquote(order == :by_input),
           executor: unquote(default),
           max_concurrency: 2,
           hooks: [
@@ -67,6 +68,10 @@ defmodule Runic.Runner.StableCausalWaveTest do
       assert_receive :done, 1000
     end
   end
+
+  defp order_key(:custom), do: & &1.node.name
+  defp order_key(:by_input), do: {:by_input, fn node, _ -> node.name end}
+  defp order_key(:stable), do: :stable
 
   test "admitted chain Promise keeps its documented internal progress" do
     owner = self()

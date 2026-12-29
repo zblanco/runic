@@ -823,14 +823,69 @@ in-flight node and input pairs. A Join task records the arrival. The coordinator
 checks the current graph for completion, without copying the earlier arrivals
 into each task. The original full-frontier behavior remains the default.
 
-Both options require unspecified ordering. Explicit `:runnable_order`,
-`:transform_runnables` hooks and grouping schedulers retain all candidates.
-The options limit preparation only. FanOut still emits items, the workflow
+Manual `:prepare_one` requires unspecified ordering. Automatic `:prepare_slots`
+also supports ordering by node and input as described below. Full Runnable
+callbacks, `:stable`, `:transform_runnables` hooks and custom schedulers retain
+all candidates. The options limit preparation only. FanOut still emits items, the workflow
 retains facts and the Worker buffers events until persistence. A custom
 scheduler can use `Workflow.activation_descriptors/1` and
 `Workflow.prepare_for_dispatch/2` for its own selection. Its prefix limit
 includes skip and defer transitions, so check for remaining work even if no
 runnable was returned. Reapply Worker options on resume.
+
+### Ordering by node and input
+
+When a Worker can rank tasks from their node and input Fact alone, it can
+decide which siblings to admit before building execution contexts. For
+example, a caller can prioritize named branches and then order occurrences
+of the same branch by an application-defined position.
+
+```elixir
+key = fn node, fact ->
+  position = case fact.value do
+    {:item, index, _payload} -> index
+    _ -> 0
+  end
+
+  {Map.get(node, :name), position}
+end
+
+{:ok, _worker} =
+  Runner.start_workflow(ExampleRunner, :ordered, workflow,
+    max_concurrency: 4,
+    runnable_order: {:by_input, key},
+    prepare_slots: true
+  )
+```
+
+Runic selects the lowest ready or active causal depth first. It sorts that
+depth by the returned key, breaking ties by activation identity. A free slot
+can admit another sibling immediately. A child waits for all work at the
+earlier depth to settle. Admission order does not determine completion order.
+
+The key runs in the Worker. Use a pure function, handle internal nodes such
+as Joins without a name, and keep returned values small. Key exceptions
+terminate the Worker. A unary `:runnable_order` callback still receives a
+complete Runnable. Use that form for keys that read prepared context.
+`{:by_input, key}` is a Runner option. Direct `Workflow.execute/3` retains
+its existing ordering API.
+
+With automatic dispatch, the default scheduler and `prepare_slots: true`,
+the Worker sorts one depth and retains only pending references. This costs
+O(w) space for w siblings and O(w log w) comparisons. Each refill checks
+the selected edges against the current graph. The Worker queues Steps,
+`SingleOutput` nodes, input bindings and Joins with standard activation.
+The optimization checks pending nodes and their immediate successors so a
+custom preparation reducer cannot invalidate a queued sibling.
+
+Graph hooks, unresolved facts, unsupported nodes and overlapping inputs
+can require eager preparation. Without slot preparation the same key works
+on the eager path. Both paths use the same depth and tie rules. New inputs,
+skips and stopped admission discard cached work. The queue is local to one
+Worker and is rebuilt from graph activations after recovery. Supply both
+options again on resume.
+
+### Executor loss and promises
 
 Outer executor loss does not prove that a node ran or failed. It does not invoke
 node retry/fallback or produce invented node lifecycle events. The Worker keeps
