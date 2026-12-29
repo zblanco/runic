@@ -1332,6 +1332,11 @@ defmodule Runic.Workflow do
   defp whole_connection_parent!(workflow, component, parents) when is_list(parents),
     do: Enum.map(parents, &whole_connection_parent!(workflow, component, &1))
 
+  # A state machine is a definition vertex. Its accumulator is the producer
+  # of the public state value, including when it feeds a grouped Join.
+  defp whole_connection_parent!(_workflow, _component, %Runic.Workflow.StateMachine{} = machine),
+    do: machine.accumulator
+
   defp whole_connection_parent!(workflow, _component, parent) do
     exports =
       Multigraph.out_edges(workflow.graph, parent, by: :component_of)
@@ -3046,6 +3051,11 @@ defmodule Runic.Workflow do
         {component_name, subcomponent_kind_or_name}
       ) do
     cmp = get_component(wrk, component_name)
+
+    subcomponent_kind_or_name =
+      if is_struct(cmp, Runic.Workflow.StateMachine) and subcomponent_kind_or_name == :reducer,
+        do: :accumulator,
+        else: subcomponent_kind_or_name
 
     for edge <-
           Multigraph.out_edges(wrk.graph, cmp,

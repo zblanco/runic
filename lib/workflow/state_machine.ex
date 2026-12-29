@@ -77,6 +77,9 @@ defmodule Runic.Workflow.StateMachine do
         ]
       )
 
+  A step attached by machine name receives the accumulator's state. Both
+  `{name, :accumulator}` and `{name, :reducer}` select that same producer.
+
   ## Block DSL with `handle`/`react` (Form 2)
 
   For state machines with complex state and event-driven transitions, the

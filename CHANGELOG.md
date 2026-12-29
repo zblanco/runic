@@ -15,6 +15,9 @@ explicitly. A merge to `main` is not a published Hex release.
   independent conditions and reactions. Bound state machines also isolate
   their accumulators and reactors. Build events retain rule, single-step
   map and reduce node IDs so replay can reconnect pending and completed work.
+- A state machine keeps its registered components when converted or merged.
+  Steps connected to the machine name consume its state. The `:reducer`
+  selector resolves the same accumulator as `:accumulator`.
 - Streamed replay preserves construction order, grouped joins, input
   occurrences and downstream work after ordered reduction. Recovery resolves
   required facts before starting a Worker.

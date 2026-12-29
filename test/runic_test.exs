@@ -1183,7 +1183,6 @@ defmodule RunicTest do
       assert match?(%Workflow{}, wrk)
     end
 
-    @tag :skip
     test "reactors can be included to respond to state changes" do
       potato_lock =
         Runic.state_machine(
@@ -1209,24 +1208,17 @@ defmodule RunicTest do
           ]
         )
 
-      productions_from_1_cycles =
-        potato_lock.workflow
-        |> Workflow.plan_eagerly({:unlock, "potato"})
-        |> Workflow.react()
-        |> Workflow.productions()
+      # Reactor matching and execution can span more than one graph cycle.
+      unlocked = potato_lock.workflow |> Workflow.react_until_satisfied({:unlock, "potato"})
 
-      assert Enum.count(productions_from_1_cycles) == 3
+      assert %{state: :unlocked} =
+               Workflow.latest_state_fact(unlocked, potato_lock.accumulator).value
 
-      workflow_after_2_cycles =
-        potato_lock.workflow
-        |> Workflow.plan_eagerly({:unlock, "potato"})
-        |> Workflow.react()
-        |> Workflow.plan()
-        |> Workflow.react()
-
-      assert Enum.count(Workflow.productions(workflow_after_2_cycles)) == 4
-
-      assert "ham" in Workflow.raw_reactions(workflow_after_2_cycles)
+      assert ["ham"] == Enum.filter(Workflow.raw_productions(unlocked), &is_binary/1)
+      refute {:error, :locked} in Workflow.raw_productions(unlocked)
+      locked = Workflow.react_until_satisfied(unlocked, :lock)
+      assert %{state: :locked} = Workflow.latest_state_fact(locked, potato_lock.accumulator).value
+      assert {:error, :locked} in Workflow.raw_productions(locked)
     end
 
     test "reactor bodies support pinned bindings alongside state_of-based matching" do

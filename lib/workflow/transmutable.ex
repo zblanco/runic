@@ -263,7 +263,7 @@ defimpl Runic.Transmutable, for: Runic.Workflow.StateMachine do
   def transmute(sm), do: to_workflow(sm)
 
   def to_workflow(%Runic.Workflow.StateMachine{} = sm) do
-    sm.workflow |> Map.put(:components, Map.put(sm.workflow.components, sm.name, sm))
+    Runic.Workflow.new(sm.name) |> Runic.Workflow.add(sm)
   end
 
   def to_component(sm), do: sm

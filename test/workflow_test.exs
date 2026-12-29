@@ -903,7 +903,6 @@ defmodule WorkflowTest do
                {:error, :no_component_by_name}
     end
 
-    @tag :skip
     test "component retrieval can return complex components in their original form" do
       state_machine =
         Runic.state_machine(
@@ -929,7 +928,7 @@ defmodule WorkflowTest do
           rules: [rule]
         )
         |> Workflow.merge(state_machine)
-        |> Workflow.add_step(Runic.step(name: "step 1", work: fn num -> num + 1 end))
+        |> Workflow.add(Runic.step(name: "step 1", work: fn num -> num + 1 end))
 
       assert Workflow.get_component(wrk, "state_machine_test") == state_machine
       assert Workflow.get_component(wrk, "rule1") == rule
@@ -962,7 +961,6 @@ defmodule WorkflowTest do
       assert 8 in results
     end
 
-    @tag :skip
     test "state machines can be connected to other components" do
       wrk =
         Runic.workflow(
@@ -1106,7 +1104,6 @@ defmodule WorkflowTest do
     #   assert Workflow.get_component(wrk, "step 1").work.(1) == 3
     # end
 
-    @tag :skip
     test "components can be connected and composed by name in a workflow" do
       wrk =
         Runic.workflow(
@@ -1120,7 +1117,7 @@ defmodule WorkflowTest do
             ),
             Runic.rule(
               fn item when is_integer(item) and item > 41 and item < 43 ->
-                item * Enum.random(1..10)
+                item * 2
               end,
               name: "rule2"
             )
@@ -1136,38 +1133,25 @@ defmodule WorkflowTest do
 
       assert %Workflow{} = wrk
 
-      # connection API should allow compatible components to be connected to eachother in the workflow
-      # it should delegate to the component protocol for how to connect and if its possible
-
-      wrk =
-        Workflow.add(
-          wrk,
-          Runic.step(fn state -> state * 4 end),
-          # name and kind of subcomponent?
-          to: {"state_machine", :reducer},
-          as: "reaction2"
+      # Register components by name and verify the subcomponent, machine
+      # and rule each deliver their value to the intended consumer.
+      graph =
+        wrk
+        |> Workflow.add(Runic.step(fn state -> state * 4 end, name: "reaction2"),
+          to: {"state_machine", :reducer}
         )
-
-      assert %Workflow{} = wrk
-
-      # The component impl should know how to attach common components to each other
-      wrk =
-        Workflow.add(
-          wrk,
-          Runic.step(fn state -> state * 4 end, name: "reaction3"),
+        |> Workflow.add(Runic.step(fn state -> state * 3 end, name: "reaction3"),
           to: "state_machine"
         )
+        |> Workflow.add(Runic.step(fn n -> n + 1 end, name: "reaction4"), to: "rule2")
 
-      assert %Workflow{} = wrk
+      for current <- [graph, Workflow.from_log(Workflow.build_log(graph))] do
+        result = Workflow.react_until_satisfied(current, 42)
 
-      wrk =
-        Workflow.add(
-          wrk,
-          Runic.step(fn n -> n + 1 end, name: "reaction4"),
-          to: "rule2"
-        )
-
-      assert %Workflow{} = wrk
+        assert Workflow.raw_productions(result, "reaction2") == [168]
+        assert Workflow.raw_productions(result, "reaction3") == [126]
+        assert Workflow.raw_productions(result, "reaction4") == [85]
+      end
     end
 
     test "a step can be added to multiple components assuming a join in order of `:to` names" do
@@ -1992,21 +1976,23 @@ defmodule WorkflowTest do
                )
     end
 
-    @tag :skip
     test "connect reactors to a state machine" do
-      wrk =
+      machine =
         Runic.state_machine(
           name: "state_machine",
           init: 0,
           reducer: fn num, state -> state + num end
         )
-        |> Runic.transmute()
+
+      wrk =
+        Runic.transmute(machine)
         |> Workflow.add(
           Runic.step(fn num -> num + 1 end, name: :add_one),
           to: {"state_machine", :reducer}
         )
 
       assert %Step{} = Workflow.get_component(wrk, :add_one)
+      assert wrk |> Workflow.react_until_satisfied(5) |> Workflow.raw_productions(:add_one) == [6]
     end
   end
 
