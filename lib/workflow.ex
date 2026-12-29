@@ -3409,7 +3409,8 @@ defmodule Runic.Workflow do
   end
 
   @doc """
-  Returns all productions of a component or sub component by name.
+  Returns all productions of a component or subcomponent by name.
+  An unregistered name returns an empty list.
 
   Many components are made up of sub components so this may return multiple facts for each part.
 
@@ -3424,9 +3425,7 @@ defmodule Runic.Workflow do
   """
   def productions(%__MODULE__{} = wrk, component_name)
       when is_atom(component_name) or is_binary(component_name) do
-    cmp = get_component(wrk, component_name)
-
-    productions(wrk, cmp)
+    extract_productions(wrk, component_name, true)
   end
 
   def productions(%__MODULE__{} = wrk, component) do
@@ -3534,13 +3533,7 @@ defmodule Runic.Workflow do
     end)
   end
 
-  def raw_productions(%__MODULE__{} = wrk, component_name)
-      when is_atom(component_name) or is_binary(component_name) do
-    cmp = get_component(wrk, component_name)
-
-    raw_productions(wrk, cmp)
-  end
-
+  @doc "Returns production values for a component, or an empty list for an unregistered name."
   def raw_productions(%__MODULE__{} = wrk, component) do
     for %Fact{value: value} <- productions(wrk, component), do: value
   end

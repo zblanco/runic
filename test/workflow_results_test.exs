@@ -5,6 +5,21 @@ defmodule Runic.WorkflowResultsTest do
   alias Runic.Workflow
   alias Runic.Workflow.Fact
 
+  @tag timeout: 2000
+  test "missing names return no facts or values without recursing on nil" do
+    workflow =
+      Runic.workflow(steps: [Runic.step(fn x -> x + 1 end, name: :present)])
+      |> Workflow.react_until_satisfied(1)
+
+    for name <- [:absent, "absent", nil] do
+      assert [] == Workflow.productions(workflow, name)
+      assert [] == Workflow.raw_productions(workflow, name)
+    end
+
+    assert [%Fact{value: 2}] = Workflow.productions(workflow, :present)
+    assert [2] == Workflow.raw_productions(workflow, :present)
+  end
+
   describe "results/1 with output_ports" do
     test "extracts values using :from bindings" do
       workflow =
