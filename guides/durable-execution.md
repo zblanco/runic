@@ -65,7 +65,11 @@ completed reduction. Older definitions still load. If the original IDs were
 never saved, rebuilding the definition alone cannot reliably repair a
 mismatched execution history.
 
-Pinned values now distinguish keyword rules built by the same factory.
+Pin values with `^` when building multiple keyword rules, function rules or
+state machines from one factory. Captured values now distinguish rule paths,
+accumulators and reactors. Use distinct names for the instances. Unpinned
+lexical values are outside the durable capture contract. Previously saved
+bound state machines may refer to old private node IDs.
 Before replacing a live Worker, stop new inputs, drain its tasks and confirm
 the checkpoint. Keep a copy of the journal, facts, snapshots and original
 application build. The in-memory event buffer changed order. Restart the

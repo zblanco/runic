@@ -1190,6 +1190,7 @@ defmodule Runic do
           reaction_hash: unquote(identity_ast(reaction_hash)),
           closure: closure
         }
+        |> Rule.scope_nodes()
       end
     end
   end
@@ -1217,7 +1218,7 @@ defmodule Runic do
     # Detect meta expressions in condition and reaction
     condition_meta_refs = detect_meta_expressions(condition)
     reaction_meta_refs = detect_meta_expressions(reaction)
-    bound? = not Enum.empty?(variable_bindings)
+    has_meta = condition_meta_refs != [] or reaction_meta_refs != []
 
     # If meta expressions found, rewrite work functions to arity-2
     {final_condition, condition_meta_refs} =
@@ -1239,14 +1240,17 @@ defmodule Runic do
     condition_arity = if condition_meta_refs != [], do: 2, else: arity
 
     {workflow, condition_hash, reaction_hash} =
-      workflow_of_rule_with_meta(
-        {final_condition, final_reaction},
-        arity,
-        condition_arity,
-        condition_meta_refs,
-        reaction_meta_refs,
-        bound?
-      )
+      if has_meta do
+        workflow_of_rule_with_meta(
+          {final_condition, final_reaction},
+          arity,
+          condition_arity,
+          condition_meta_refs,
+          reaction_meta_refs
+        )
+      else
+        workflow_of_rule({rewritten_condition, rewritten_reaction}, arity)
+      end
 
     source =
       quote do
@@ -1261,7 +1265,7 @@ defmodule Runic do
 
     closure = build_closure(closure_source, variable_bindings, env)
 
-    if not bound? do
+    if Enum.empty?(variable_bindings) do
       rule_hash = Components.fact_hash(source)
       rule_name = name || default_component_name("rule", rule_hash)
 
@@ -1284,10 +1288,6 @@ defmodule Runic do
       quote do
         closure = unquote(closure)
         rule_hash = closure.hash
-        # Two calls to the same factory share an AST. Scope both nodes by
-        # the closure so pinned parameters cannot alias in a merged graph.
-        condition_id = Components.fact_hash({:rule_condition, rule_hash})
-        reaction_id = Components.fact_hash({:rule_reaction, rule_hash})
 
         rule_name =
           unquote(runtime_component_name(base_name, "rule", quote(do: rule_hash)))
@@ -1296,17 +1296,14 @@ defmodule Runic do
           name: rule_name,
           arity: unquote(arity),
           workflow: unquote(workflow),
-          condition_hash: condition_id,
-          reaction_hash: reaction_id,
-          legacy_node_ids: %{
-            condition: unquote(identity_ast(condition_hash)),
-            reaction: unquote(identity_ast(reaction_hash))
-          },
+          condition_hash: unquote(identity_ast(condition_hash)),
+          reaction_hash: unquote(identity_ast(reaction_hash)),
           hash: rule_hash,
           closure: closure,
           inputs: unquote(rewritten_opts[:inputs]),
           outputs: unquote(rewritten_opts[:outputs])
         }
+        |> Rule.scope_nodes()
       end
     end
   end
@@ -1444,6 +1441,7 @@ defmodule Runic do
           inputs: unquote(rewritten_opts[:inputs]),
           outputs: unquote(rewritten_opts[:outputs])
         }
+        |> Rule.scope_nodes()
       end
     end
   end
@@ -1716,7 +1714,11 @@ defmodule Runic do
 
     # Build derived workflow AST
     workflow_ast =
-      build_state_machine_workflow(accumulator_ast, reactor_rules_ast, state_machine_name)
+      build_state_machine_workflow(
+        quote(do: sm_accumulator),
+        quote(do: sm_reactor_rules),
+        state_machine_name
+      )
 
     source =
       quote do
@@ -1726,8 +1728,15 @@ defmodule Runic do
     quote do
       unquote_splicing(Enum.reverse(variable_bindings))
 
-      sm_accumulator = unquote(accumulator_ast)
-      sm_reactor_rules = unquote(reactor_rules_ast)
+      sm_bindings = unquote(bindings)
+
+      {sm_hash, sm_accumulator, sm_reactor_rules} =
+        StateMachine.scope_nodes(
+          unquote(identity_ast(state_machine_hash)),
+          sm_bindings,
+          unquote(accumulator_ast),
+          unquote(reactor_rules_ast)
+        )
 
       %StateMachine{
         name: unquote(state_machine_name),
@@ -1738,8 +1747,8 @@ defmodule Runic do
         reactor_rules: sm_reactor_rules,
         workflow: unquote(workflow_ast),
         source: unquote(Macro.escape(source)),
-        hash: unquote(identity_ast(state_machine_hash)),
-        bindings: unquote(bindings),
+        hash: sm_hash,
+        bindings: sm_bindings,
         inputs: unquote(inputs),
         outputs: unquote(outputs)
       }
@@ -5778,8 +5787,7 @@ defmodule Runic do
          rule_arity,
          condition_arity,
          condition_meta_refs,
-         reaction_meta_refs,
-         bound? \\ false
+         reaction_meta_refs
        ) do
     reaction_ast_hash = Components.fact_hash(reaction)
     escaped_reaction_meta_refs = escape_meta_refs(reaction_meta_refs)
@@ -5788,8 +5796,7 @@ defmodule Runic do
       quote do
         Step.new(
           work: unquote(reaction),
-          hash:
-            unquote(if bound?, do: quote(do: reaction_id), else: identity_ast(reaction_ast_hash)),
+          hash: unquote(identity_ast(reaction_ast_hash)),
           meta_refs: unquote(escaped_reaction_meta_refs)
         )
       end
@@ -5801,10 +5808,7 @@ defmodule Runic do
       quote do
         Condition.new(
           work: unquote(condition),
-          hash:
-            unquote(
-              if bound?, do: quote(do: condition_id), else: identity_ast(condition_ast_hash)
-            ),
+          hash: unquote(identity_ast(condition_ast_hash)),
           arity: unquote(condition_arity),
           meta_refs: unquote(escaped_condition_meta_refs)
         )

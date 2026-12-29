@@ -24,6 +24,17 @@ defmodule Runic.Workflow.Private do
 
   def root(), do: %Root{}
 
+  # Rules and single-step maps are small connected graphs. Reinsert their
+  # edges so the label index and edge properties follow the restored IDs.
+  # Multigraph.replace_vertex/3 alone leaves the label index stale.
+  def restore_pipeline_nodes(graph, replacements) do
+    replace = fn node -> Map.get(replacements, Components.vertex_id_of(node), node) end
+
+    Enum.reduce(Multigraph.edges(graph), Workflow.new().graph, fn edge, acc ->
+      Multigraph.add_edge(acc, %{edge | v1: replace.(edge.v1), v2: replace.(edge.v2)})
+    end)
+  end
+
   def register_component(%Workflow{} = workflow, component) do
     hash = Component.hash(component)
 

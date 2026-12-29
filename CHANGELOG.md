@@ -11,8 +11,9 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ### Fixed
 
-- Keyword rules created at one call site with different pinned values have
-  independent conditions and reactions. Build events retain rule, single-step
+- Keyword and function rules created with different pinned values have
+  independent conditions and reactions. Bound state machines also isolate
+  their accumulators and reactors. Build events retain rule, single-step
   map and reduce node IDs so replay can reconnect pending and completed work.
 - Streamed replay preserves construction order, grouped joins, input
   occurrences and downstream work after ordered reduction. Recovery resolves

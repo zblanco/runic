@@ -130,4 +130,53 @@ defmodule Runic.BoundRuleTest do
       assert restored |> Workflow.react_until_satisfied() |> Workflow.raw_productions() == [:left]
     end
   end
+
+  test "bound function rules expose matching standalone, live and replayed paths" do
+    rules = for n <- [2, 3], do: Runic.rule(fn x when is_number(x) -> x * ^n end)
+    assert Enum.map(rules, &Workflow.Rule.run(&1, 5)) == [10, 15]
+
+    workflow = Enum.reduce(rules, Workflow.new(), &Workflow.add(&2, &1))
+
+    for base <- [workflow, Workflow.from_log(Workflow.build_log(workflow))] do
+      live = base |> Workflow.enable_event_emission() |> Workflow.react_until_satisfied(5)
+
+      replayed =
+        Workflow.from_events(Workflow.build_log(base) ++ Enum.reverse(live.uncommitted_events))
+
+      for w <- [live, replayed], do: assert(Enum.sort(Workflow.raw_productions(w)) == [10, 15])
+    end
+  end
+
+  test "state machine factories isolate accumulators and reactors across two inputs and replay" do
+    machines =
+      for n <- [2, 3] do
+        name = "scaled_#{n}"
+
+        Runic.state_machine(
+          name: ^name,
+          init: 0,
+          reducer: fn x, acc -> acc + x * ^n end,
+          reactors: [fn s when s > 0 -> {:state, s} end]
+        )
+      end
+
+    base = Enum.reduce(machines, Workflow.new(), &Workflow.add(&2, &1))
+    live = base |> Workflow.enable_event_emission() |> Workflow.react_until_satisfied(5)
+
+    replayed =
+      Workflow.from_events(Workflow.build_log(base) ++ Enum.reverse(live.uncommitted_events))
+
+    for w <- [live, replayed] do
+      assert Enum.map(machines, &Workflow.latest_state_fact(w, &1.accumulator).value) == [10, 15]
+      next = Workflow.react_until_satisfied(w, 2)
+
+      assert Enum.map(machines, &Workflow.latest_state_fact(next, &1.accumulator).value) == [
+               14,
+               21
+             ]
+
+      states = for {:state, n} <- Workflow.raw_productions(next), do: n
+      assert Enum.sort(states) == [10, 14, 15, 21]
+    end
+  end
 end

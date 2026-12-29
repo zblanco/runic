@@ -162,4 +162,26 @@ defmodule Runic.Workflow.StateMachine do
     :inputs,
     :outputs
   ]
+
+  @doc false
+  def scope_nodes(hash, bindings, accumulator, rules) when map_size(bindings) == 0,
+    do: {hash, accumulator, rules}
+
+  def scope_nodes(hash, bindings, accumulator, rules) do
+    alias Runic.Workflow.{Components, Rule}
+
+    # The caller environment is needed for evaluation, never for identity.
+    id = Components.fact_hash({:state_machine, hash, Map.delete(bindings, :__caller_context__)})
+    acc = %{accumulator | hash: Components.fact_hash({:state_machine_accumulator, id})}
+
+    reactors =
+      Enum.with_index(rules, fn rule, index ->
+        Rule.scope_nodes(%{
+          rule
+          | hash: Components.fact_hash({:state_machine_reactor, id, index})
+        })
+      end)
+
+    {id, acc, reactors}
+  end
 end

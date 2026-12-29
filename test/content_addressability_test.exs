@@ -39,14 +39,11 @@ defmodule RunicContentAddressabilityTest do
       assert Enum.uniq(hashes) == hashes, "All pinned step hashes should be unique"
     end
 
-    @tag :skip
     test "rules with different variable values have unique hashes" do
-      # TODO: Update after rule macro supports closures
-      # Rules need closure support to properly capture variables
       rules =
         for threshold <- [10, 20, 30, 40, 50] do
           Runic.rule(
-            fn x when x > 10 -> x * 2 end,
+            fn x when x > 10 -> x * ^threshold end,
             name: "rule_#{threshold}"
           )
         end
@@ -54,12 +51,10 @@ defmodule RunicContentAddressabilityTest do
       hashes =
         Enum.map(rules, &{&1.hash, &1.condition_hash, &1.reaction_hash})
 
-      assert length(hashes) >= 1
+      assert length(Enum.uniq(hashes)) == 5
     end
 
-    @tag :skip
     test "rules with pinned variables have unique hashes" do
-      # TODO: Update after rule macro supports closures
       rules =
         for multiplier <- [2, 3, 4] do
           Runic.rule(
@@ -74,7 +69,6 @@ defmodule RunicContentAddressabilityTest do
       assert Enum.uniq(hashes) == hashes, "All rule hashes with pinned vars should be unique"
     end
 
-    @tag :skip
     test "accumulators with different variable values have unique hashes" do
       accumulators =
         for increment <- [1, 2, 3, 4, 5] do
@@ -91,7 +85,6 @@ defmodule RunicContentAddressabilityTest do
       assert Enum.uniq(hashes) == hashes, "All accumulator hashes should be unique"
     end
 
-    @tag :skip
     test "state machines with different variable values have unique hashes" do
       state_machines =
         for multiplier <- [10, 20, 30] do
@@ -108,7 +101,6 @@ defmodule RunicContentAddressabilityTest do
       assert Enum.uniq(hashes) == hashes, "All state machine hashes should be unique"
     end
 
-    @tag :skip
     test "map expressions with different variable values have unique hashes" do
       maps =
         for factor <- [2, 3, 4, 5] do
@@ -125,7 +117,6 @@ defmodule RunicContentAddressabilityTest do
       assert Enum.uniq(hashes) == hashes, "All map hashes should be unique"
     end
 
-    @tag :skip
     test "reduce expressions with different variable values have unique hashes" do
       reducers =
         for offset <- [0, 10, 20, 30] do
@@ -176,12 +167,11 @@ defmodule RunicContentAddressabilityTest do
       end
     end
 
-    @tag :skip
     test "rules with different thresholds execute correctly" do
       rules =
         for threshold <- [5, 10, 15] do
           Runic.rule(
-            fn x when is_integer(x) and x > threshold -> {:above, threshold, x} end,
+            fn x when is_integer(x) and x > threshold -> {:above, ^threshold, x} end,
             name: "threshold_#{threshold}"
           )
         end
@@ -211,7 +201,6 @@ defmodule RunicContentAddressabilityTest do
       refute {:above, 15, 7} in results_7
     end
 
-    @tag :skip
     test "accumulators with different increments produce different results" do
       input = Runic.step(fn x -> x end, name: :input)
 

@@ -2106,9 +2106,10 @@ defmodule Runic.Workflow do
     {fan, step} = single_mapper(pipeline.graph)
 
     graph =
-      pipeline.graph
-      |> Multigraph.replace_vertex(fan, %{fan | hash: ids.fan_out})
-      |> Multigraph.replace_vertex(step, %{step | hash: ids.step, name: ids.name})
+      Private.restore_pipeline_nodes(pipeline.graph, %{
+        fan.hash => %{fan | hash: ids.fan_out},
+        step.hash => %{step | hash: ids.step, name: ids.name}
+      })
 
     %{map | pipeline: %{pipeline | graph: graph}}
   end

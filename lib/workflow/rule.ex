@@ -38,15 +38,39 @@ defmodule Runic.Workflow.Rule do
     struct!(__MODULE__, opts)
   end
 
+  # The same factory can produce rules with identical syntax but different
+  # bindings. Scope internal vertices as well as the public component.
+  @doc false
+  def scope_nodes(rule) do
+    legacy = %{condition: rule.condition_hash, reaction: rule.reaction_hash}
+
+    ids = %{
+      condition:
+        rule.condition_hash && Workflow.Components.fact_hash({:rule_condition, rule.hash}),
+      reaction: Workflow.Components.fact_hash({:rule_reaction, rule.hash})
+    }
+
+    put_node_ids(%{rule | legacy_node_ids: legacy}, ids)
+  end
+
   @doc false
   def put_node_ids(%{condition_hash: c, reaction_hash: r} = rule, %{condition: c, reaction: r}),
     do: rule
 
   def put_node_ids(rule, ids) do
-    graph =
-      rule.workflow.graph
-      |> replace_node(rule.condition_hash, ids.condition)
-      |> replace_node(rule.reaction_hash, ids.reaction)
+    nodes = rule.workflow.graph.vertices
+    reaction = %{Map.fetch!(nodes, rule.reaction_hash) | hash: ids.reaction}
+    replacements = %{rule.reaction_hash => reaction}
+
+    replacements =
+      if rule.condition_hash do
+        condition = %{Map.fetch!(nodes, rule.condition_hash) | hash: ids.condition}
+        Map.put(replacements, rule.condition_hash, condition)
+      else
+        replacements
+      end
+
+    graph = Workflow.Private.restore_pipeline_nodes(rule.workflow.graph, replacements)
 
     %{
       rule
@@ -54,13 +78,6 @@ defmodule Runic.Workflow.Rule do
         condition_hash: ids.condition,
         reaction_hash: ids.reaction
     }
-  end
-
-  defp replace_node(graph, hash, hash), do: graph
-
-  defp replace_node(graph, old, new) do
-    node = Map.fetch!(graph.vertices, old)
-    Multigraph.replace_vertex(graph, node, %{node | hash: new})
   end
 
   @spec check(Runic.Workflow.Rule.t(), any) :: boolean
