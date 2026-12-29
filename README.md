@@ -15,7 +15,7 @@ Add [Runic](https://hex.pm/packages/runic) to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:runic, "~> 0.1.0-alpha.14"}
+    {:runic, "~> 0.1.0-alpha.15"}
   ]
 end
 ```

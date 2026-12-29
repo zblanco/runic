@@ -2,7 +2,7 @@ defmodule Runic.MixProject do
   use Mix.Project
 
   @repo_url "https://github.com/zblanco/runic"
-  @version "0.1.0-alpha.14"
+  @version "0.1.0-alpha.15"
 
   def project do
     [
@@ -182,6 +182,8 @@ defmodule Runic.MixProject do
 
   defp package do
     [
+      files: ~w(lib .formatter.exs mix.exs README.md LICENSE CHANGELOG.md
+                test/support/durable_store_contract.ex test/support/group_commit_contract.ex),
       maintainers: ["Zack White"],
       licenses: ["Apache-2.0"],
       links: %{"Github" => @repo_url}

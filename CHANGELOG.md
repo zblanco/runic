@@ -7,7 +7,41 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ## Unreleased
 
-## 0.1.0-alpha.14 (planned)
+## 0.1.0-alpha.15 (unreleased)
+
+### Fixed
+
+- Keyword rules created at one call site with different pinned values have
+  independent conditions and reactions. Build events retain rule, single-step
+  map and reduce node IDs so replay can reconnect pending and completed work.
+- Streamed replay preserves construction order, grouped joins, input
+  occurrences and downstream work after ordered reduction. Recovery resolves
+  required facts before starting a Worker.
+
+### Added
+
+- Receipt-capable Stores support fenced appends, retries after lost replies
+  and durable projections. Legacy Stores keep their existing guarantees.
+- Automatic Workers can opt into `prepare_slots: true` with the default
+  scheduler. Custom ordering, grouping and transforms retain full preparation.
+  Other opt-ins include `atomic_facts`, `snapshot_strategy` and
+  `share_vertex_ids` on resume. Runtime dependencies are unchanged.
+- The Hex package includes two adapter contract suites under `test/support`.
+  They compile only when required by an adapter's tests.
+
+### Upgrading
+
+Drain and checkpoint live Workers before replacing code. Restart from the
+Store and supply runtime options and context again. The in-memory event
+buffer changed order. Keep `ComponentAdded.node_ids` in custom codecs.
+Replay rejects missing producer nodes and ambiguous bound rules. Test old
+histories on a copy before switching writers. Some alpha.14 histories lack
+the original IDs. Restore them only from a verified original definition or
+rebuild from trusted inputs after reconciling external effects. Keep the
+old backup for rollback. Older readers may reject new events. See the
+[durability guide](https://github.com/zblanco/runic/blob/main/guides/durable-execution.md).
+
+## 0.1.0-alpha.14 - 2026-12-12
 
 ### Added
 

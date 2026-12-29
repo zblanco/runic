@@ -55,13 +55,39 @@ The log contains two kinds of events:
 
 Together these are sufficient to reconstruct both the workflow's structure and its execution state.
 
-For a single-step `Runic.map` or a `Runic.reduce`, preserve the optional
-`ComponentAdded.node_ids` when encoding build events. Runtime events reference
-the internal fan-out, mapper and fan-in by their original IDs. Evaluating a
+### Upgrading stored workflows to alpha.15
+
+Preserve `ComponentAdded.node_ids` in custom codecs. Rules record their
+condition and reaction IDs. A single-step map and a reduce record their
+internal fan-out, mapper and fan-in IDs. Evaluating a
 captured closure can otherwise produce different IDs on replay, hiding a
 completed reduction. Older definitions still load. If the original IDs were
 never saved, rebuilding the definition alone cannot reliably repair a
 mismatched execution history.
+
+Pinned values now distinguish keyword rules built by the same factory.
+Before replacing a live Worker, stop new inputs, drain its tasks and confirm
+the checkpoint. Keep a copy of the journal, facts, snapshots and original
+application build. The in-memory event buffer changed order. Restart the
+Worker and supply the same runtime options and context on resume.
+
+Test recovery on an isolated copy with effects disabled. Compare expected
+pending activations, outputs and Join arrivals for both full replay and a
+snapshot with its tail. A successful decode alone cannot establish that old
+events are complete. `Workflow.from_events/2` raises
+`Runic.Workflow.ReplayError` on an unknown activation or producer, or a
+collision between bound rule paths. `Runner.resume/3` returns
+`{:error, {reason, event_module, node_hash}}` before dispatch. The reasons
+are `:unknown_replay_node` and `:ambiguous_replay_node`. An external
+input can legitimately have a producer outside this graph.
+
+For a mismatch, stop automatic retries. If the original compiler and
+definitions are available, verify the bindings, names and component hashes
+against the stored build. Restore missing IDs on a copy only when each
+internal node has a unique match. Otherwise drain on the old deployment
+when possible, reconcile external effects and rebuild in a fresh stream
+from trusted inputs. Keep older readers away from streams written by
+alpha.15. Rollback requires the old application and pre-upgrade data.
 
 For flat maps consisting of a list of steps, or a pair of step lists with
 a join, the map closure is the build record. The ordered branch definition
@@ -744,6 +770,18 @@ end
 ```
 
 `checkpoint/3`, `delete/2`, `list/1`, and `exists?/2` are optional callbacks.
+
+#### Adapter contract tests
+
+The Hex package includes `test/support/durable_store_contract.ex` and
+`test/support/group_commit_contract.ex`. An adapter test can load either
+source from its Runic dependency. The first covers receipt-aware Stores
+with a supervised database owner. The second covers single-owner group
+commit. They introduce no runtime dependency on ExUnit.
+
+```elixir
+Code.require_file("test/support/durable_store_contract.ex", Mix.Project.deps_paths()[:runic])
+```
 
 #### ETS Adapter (Default)
 
