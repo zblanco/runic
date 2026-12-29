@@ -126,10 +126,18 @@ defmodule Runic.Runner do
     ready activations only up to available concurrency. Skip in-flight
     occurrences and finalize Joins on the coordinator as with `:prepare_one`.
     Defaults to false. Use for wide frontiers with asynchronous execution.
-    Both options require unspecified order and no runnable transform. Custom
-    schedulers, explicit ordering and transforms keep the full frontier.
-    These options do not bound fan-out emission, retained facts or task memory.
-    Supply them again on resume.
+    Supports unspecified order or `{:by_input, fun}`. Transforms and custom
+    schedulers keep the full frontier. The limit applies to preparation only.
+    Fan-out, retained facts and task memory have their own costs.
+  - `:runnable_order` - Unspecified by default. `:stable` orders by activation
+    identity within the lowest ready or active causal depth. A unary function
+    sorts that depth by a full Runnable. Both use eager preparation.
+    `{:by_input, fun}` calls `fun.(node, input_fact)` at that depth and uses
+    activation identity for ties. Use a pure key. With `:prepare_slots`, the
+    Worker can queue references for Steps, SingleOutput nodes, input bindings
+    and Joins. Unresolved inputs, graph hooks and unsupported activations
+    use eager ordering. The queue costs linear space in the sibling count.
+    Supply runtime options again on resume.
   - `:owner` - `:background` (default) lets the workflow outlive its caller.
     A local PID selects owned execution: owner death cancels the Worker and
     its native work without persistence. Owned Workers are not restarted

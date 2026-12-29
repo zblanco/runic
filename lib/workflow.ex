@@ -5137,7 +5137,7 @@ defmodule Runic.Workflow do
     |> activation_descriptors()
     |> Stream.reject(&MapSet.member?(active, {&1.node_hash, &1.fact_hash}))
     |> Enum.reduce_while({workflow, [], slots}, fn descriptor, {wrk, ready, left} ->
-      case prepare_descriptor(descriptor, {wrk, []}, :arrival) do
+      case prepare_activation(wrk, descriptor) do
         {next, []} -> {:cont, {next, ready, left}}
         {next, [r]} when left == 1 -> {:halt, {next, [r | ready], 0}}
         {next, [r]} -> {:cont, {next, [r | ready], left - 1}}
@@ -5145,6 +5145,10 @@ defmodule Runic.Workflow do
     end)
     |> then(fn {wrk, ready, _} -> {wrk, Enum.reverse(ready)} end)
   end
+
+  @doc false
+  def prepare_activation(workflow, descriptor),
+    do: prepare_descriptor(descriptor, {workflow, []}, :arrival)
 
   defp prepare_descriptor(descriptor, {wrk, runnables}, mode \\ :snapshot) do
     # Earlier skip/defer reducers can consume other activations from this snapshot.

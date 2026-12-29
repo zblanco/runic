@@ -7,6 +7,13 @@ explicitly. A merge to `main` is not a published Hex release.
 
 ## Unreleased
 
+### Added
+
+- Runner Workers accept `runnable_order: {:by_input, fun}` for keys computed
+  from a node and input Fact. With `prepare_slots: true`, eligible Workers
+  order each sibling group once and prepare only available slots. Existing
+  ordering modes and defaults are unchanged.
+
 ## 0.1.0-alpha.15 (unreleased)
 
 ### Fixed
